@@ -10,7 +10,8 @@
   trio layout team 6                the TEAM strip's height in rows (also: team smaller / team bigger)
   trio layout reset                 back to the built-in arrangement
 
-Names: claude, grok, codex, gemini, local (only those present in the session). The TEAM strip stays
+Names: claude, grok, codex, gemini, local, and any agent you added with `trio add` (only those present in the
+session). Added agents form one more column on the right unless you place them. The TEAM strip stays
 full width at the bottom; drag its border or use `trio layout team N` to change its height.
 
 The arrangement is saved in ${XDG_CONFIG_HOME:-~/.config}/trio/layout and used for every session.
@@ -25,9 +26,30 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
 AGENTS = ("claude", "grok", "codex", "gemini", "local")
 TEAM_ROWS = 9
 WINDOW = "agents"
+
+
+def custom_names():
+    """Names of the agents added with `trio add` (an unreadable list is no list)."""
+    try:
+        import trio_common
+        return list(trio_common.all_custom_agents())
+    except Exception:
+        return []
+
+
+def is_agent(role):
+    """Any pane with a role except the TEAM strip: the built-in agents and the ones you added."""
+    return bool(role) and role != "team"
+
+
+def ordered(roles):
+    """Built-in agents in their usual order, then the others (agents you added) in the order given."""
+    return [r for r in AGENTS if r in roles] + [r for r in roles if is_agent(r) and r not in AGENTS]
 
 
 QUIET_SECONDS = 1.5   # after a layout command, how long auto-save ignores the resize reports it caused
@@ -49,9 +71,14 @@ def layout_file():
 # ---------- spec: {"columns": [{"width": pct, "panes": [{"role": r, "height": pct}]}], "team": rows} ----------
 
 def default_spec(roles):
-    roles = [r for r in AGENTS if r in roles]
+    roles = ordered(roles)
     if not roles:
         return {"columns": [], "team": TEAM_ROWS}
+    extra = [r for r in roles if r not in AGENTS]
+    if extra and len(extra) < len(roles):          # added agents: one more column; the built-in layout stays as it was
+        spec = default_spec([r for r in roles if r in AGENTS])
+        spec["columns"].append({"panes": [{"role": r} for r in extra]})
+        return normalise(spec)
     lead = "claude" if "claude" in roles else roles[0]
     rest = [r for r in roles if r != lead]
     if not rest:
@@ -120,8 +147,10 @@ def parse_spec(text, roles):
                 word = "local"
             if not word:
                 continue
-            if word not in AGENTS:
-                raise ValueError(f"unknown pane '{word}' (use: {', '.join(AGENTS)})")
+            allowed = list(AGENTS) + [r for r in roles if is_agent(r) and r not in AGENTS] + \
+                [n for n in custom_names() if n not in AGENTS and n not in roles]
+            if word not in allowed:
+                raise ValueError(f"unknown pane '{word}' (use: {', '.join(allowed)})")
             if word in seen:
                 raise ValueError(f"'{word}' is listed twice")
             seen.append(word)
@@ -138,7 +167,7 @@ def parse_spec(text, roles):
 
 def reconcile(spec, roles):
     """Fit a spec to the panes a session really has: drop absent ones, append unlisted ones."""
-    roles = [r for r in AGENTS if r in roles]
+    roles = ordered(roles)
     cols = []
     for c in spec.get("columns", []):
         panes = [dict(p) for p in c.get("panes", []) if p.get("role") in roles]
@@ -225,7 +254,7 @@ def window_info(session):
 def observed(panes, win):
     """The arrangement on screen as a spec, or None if it is not columns over a full-width team strip."""
     team = [p for p in panes if p["role"] == "team"]
-    agents = [p for p in panes if p["role"] in AGENTS]
+    agents = [p for p in panes if is_agent(p["role"])]
     if not agents or len(agents) + len(team) != len(panes):
         return None
     if len({p["role"] for p in agents}) != len(agents) or len(team) > 1:
@@ -335,7 +364,7 @@ def apply(session, spec=None, quiet=False):
     ensure_hooks(session)
     if win["zoomed"]:                                 # resizing would un-zoom the pane you are reading
         return 0
-    roles = [p["role"] for p in panes if p["role"] in AGENTS]
+    roles = [p["role"] for p in panes if is_agent(p["role"])]
     if not roles or any(not p["role"] for p in panes):
         if not quiet:
             print("trio layout: this window has panes trio does not know; leaving it alone", file=sys.stderr)
@@ -390,7 +419,7 @@ def save(session, quiet=False, auto=False):
                   "cannot be saved. Use: trio layout \"claude | grok codex | gemini local\"", file=sys.stderr)
         return 0 if auto else 1
     spec = normalise(spec)
-    roles = [p["role"] for p in panes if p["role"] in AGENTS]
+    roles = [p["role"] for p in panes if is_agent(p["role"])]
     saved = load_saved()
     reference = reconcile(saved, roles) if saved else default_spec(roles)
     if auto and close_enough(spec, reference):        # only rounding moved: keep what is stored
@@ -437,7 +466,7 @@ def main(argv):
     if not win or not panes:
         print(f"trio layout: no trio session called '{session}'", file=sys.stderr)
         return 1
-    roles = [p["role"] for p in panes if p["role"] in AGENTS]
+    roles = [p["role"] for p in panes if is_agent(p["role"])]
 
     if cmd == "show":
         now = observed(panes, win)

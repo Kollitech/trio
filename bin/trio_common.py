@@ -9,6 +9,7 @@ import json
 import os
 import queue
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -263,6 +264,8 @@ def pane_colors():
     if truthy_off(raw):
         return {}
     out = dict(PANE_COLORS)
+    for name, spec in custom_agents().items():          # agents added with `trio add` (see below)
+        out[name] = spec.get("color") or custom_fallback_color(name)
     for item in raw.replace(",", " ").split():
         k, _, v = item.partition("=")
         k, v = k.strip().lower(), v.strip()
@@ -283,6 +286,176 @@ def pane_color_options(role):
 
 # the border label: a coloured badge when the pane has a colour, plain bold text otherwise
 BORDER_FORMAT = "#{?@color,#[fg=black#,bg=#{@color}#,bold],#[bold]} #{@label} #[default]"
+
+
+# ---------- custom agents (`trio add`): any command-line agent as a pane, and for team / MCP ------------------
+#
+# <config_home>/agents holds one agent per group of lines, plain text you can edit by hand (a line that starts
+# with # is a comment; there are no comments after a value):
+#
+#   aider = aider --yes
+#   aider.ask = aider --message-file {prompt_file} --yes
+#   aider.color = #FF8800
+#
+# "<name> = <command>" is the pane command; .ask (optional) is how team and the MCP tools run it headlessly;
+# .color (optional) is the pane colour (#RRGGBB or a tmux colour name).
+# {prompt_file} in an .ask template is replaced by the path of a 0600 temp file that holds the prompt; without it
+# the prompt goes to the program's standard input. The template is split with shlex (POSIX rules) and run without
+# a shell, so no user text other than that path ever becomes an argument.
+
+BUILTIN_ROLES = ("claude", "grok", "gemini", "codex", "local", "team", "kai")
+# words `trio <word>` already means something (a custom agent may not take them), plus the layout words
+TRIO_WORDS = ("help", "project", "open", "resume", "sessions", "close", "rename", "welcome", "live", "layout",
+              "swap", "save", "quota", "setup", "doctor", "train", "mcp", "add", "remove", "agents", "set",
+              "reset", "show", "apply", "none", "smaller", "bigger")
+AGENT_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{1,15}$")
+# fixed fallback palette for agents without a colour of their own; none of these is a built-in agent's colour
+CUSTOM_COLORS = ("#F472B6", "#FB923C", "#2DD4BF", "#A3E635", "#F87171", "#38BDF8", "#E879F9", "#FDE68A")
+CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def agents_file():
+    return config_home() / "agents"
+
+
+def check_agent_name(name):
+    """None when `name` can be a custom agent, else the reason it cannot."""
+    if not isinstance(name, str) or not AGENT_NAME_RE.match(name):
+        return ("'%s' is not a usable name: use 2 to 16 characters, starting with a letter, then lowercase "
+                "letters, digits or '-'" % (name if isinstance(name, str) else "?"))
+    if name in BUILTIN_ROLES:
+        return "'%s' is one of the built-in agents" % name
+    if name in TRIO_WORDS:
+        return "'%s' is already a trio command" % name
+    return None
+
+
+def parse_agents(text):
+    """{name: {"pane": str, "ask": str, "color": str}} in file order. Lines that do not fit are ignored."""
+    out, extra = {}, {}
+    for line in text.lstrip("\ufeff").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if not v or CONTROL_RE.search(v):
+            continue
+        name, dot, field = k.partition(".")
+        if check_agent_name(name):
+            continue
+        if not dot:
+            out.setdefault(name, {"pane": "", "ask": "", "color": ""})["pane"] = v
+        elif field in ("ask", "color"):
+            extra.setdefault(name, {})[field] = v
+    for name, fields in extra.items():
+        if name in out:
+            out[name].update(fields)
+    return {n: a for n, a in out.items() if a["pane"]}
+
+
+def serialize_agents(agents):
+    lines = ["# agents added with `trio add` (edit by hand or use `trio add` / `trio remove`)",
+             "#   <name> = <pane command>      <name>.ask = <headless command, {prompt_file} or stdin>      <name>.color = <colour>"]
+    for name, a in agents.items():
+        lines.append("%s = %s" % (name, a["pane"]))
+        if a.get("ask"):
+            lines.append("%s.ask = %s" % (name, a["ask"]))
+        if a.get("color"):
+            lines.append("%s.color = %s" % (name, a["color"]))
+    return "\n".join(lines) + "\n"
+
+
+def all_custom_agents():
+    """Every agent in the file, whether or not custom agents are switched off."""
+    try:
+        return parse_agents(read_text(agents_file()))
+    except OSError:
+        return {}
+
+
+def custom_agents_enabled():
+    v = os.environ.get("TRIO_AGENTS_OFF", "").strip()
+    return not v or truthy_off(v)           # TRIO_AGENTS_OFF=1 (or yes/on) switches them off; 0 or empty leaves them on
+
+
+def custom_agents():
+    return all_custom_agents() if custom_agents_enabled() else {}
+
+
+def save_custom_agents(agents):
+    path = agents_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    write_text(tmp, serialize_agents(agents), 0o644)
+    os.replace(tmp, str(path))
+
+
+def custom_fallback_color(name):
+    names = list(all_custom_agents())
+    i = names.index(name) if name in names else 0
+    return CUSTOM_COLORS[i % len(CUSTOM_COLORS)]
+
+
+def pane_command_ready(spec):
+    """True when the first word of an agent's pane command is on PATH."""
+    try:
+        words = shlex.split(spec.get("pane", ""))
+    except ValueError:
+        return False
+    return bool(words) and which(words[0]) is not None
+
+
+def custom_ask_argv(template, prompt_file):
+    """The argv for an .ask template: shlex words, {prompt_file} replaced by the path. -> (argv, uses_file).
+    Raises UserError for a template that cannot be used."""
+    try:
+        words = shlex.split(template)
+    except ValueError as e:
+        raise UserError("the --ask command is not valid shell words: %s" % e)
+    if not words:
+        raise UserError("the --ask command is empty")
+    uses = any("{prompt_file}" in w for w in words)
+    return [w.replace("{prompt_file}", prompt_file or "") for w in words], uses
+
+
+def custom_oneshot(agent, prompt, cwd=None, timeout=600):
+    """Run a custom agent headlessly with its .ask template. -> (text, error). The prompt goes in a 0600 temp
+    file ({prompt_file}) or on stdin. The agent runs exactly as the command you gave: trio cannot make it
+    read-only."""
+    spec = all_custom_agents().get(agent)
+    if not spec:
+        return "", "unknown agent %s" % agent
+    if not spec.get("ask"):
+        return "", ("%s has no headless command; add one with: trio add %s \"%s\" --ask \"<command>\"  "
+                    "(use {prompt_file} where the prompt file goes, or leave it out to send the prompt on stdin)"
+                    % (agent, agent, spec["pane"]))
+    tmp = None
+    try:
+        uses = "{prompt_file}" in spec["ask"]
+        if uses:
+            fd, tmp = tempfile.mkstemp(prefix="trio_%s_" % agent, suffix=".txt")
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(prompt)
+            best_effort_chmod(tmp, 0o600)
+        argv, _ = custom_ask_argv(spec["ask"], tmp)
+        if which(argv[0]) is None:
+            return "", "%s is not installed" % argv[0]
+        out, err, rc = run_command(argv, None if uses else prompt, str(cwd) if cwd else None, timeout)
+    except UserError as e:
+        return "", str(e)
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    out = out.strip()
+    if rc is None:
+        return "", err
+    if rc != 0 and not out:
+        return "", err.strip()[-600:] or "exit %s" % rc
+    return (out, "") if out else ("", "empty answer")
 
 
 # ---------- local model (Ollama-compatible) -------------------------------------------------------
@@ -1238,6 +1411,8 @@ def _oneshot(agent, prompt, cwd, timeout):
 
 
 def _oneshot_inner(agent, prompt, cwd, timeout):
+    if agent in custom_agents():
+        return custom_oneshot(agent, prompt, cwd, timeout)
     if agent not in CLOUD_CLIS:
         return "", f"unknown agent {agent}"
     if which(agent) is None:

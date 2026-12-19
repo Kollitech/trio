@@ -16,6 +16,8 @@
 #   trio resume     running sessions, pick one to go back to · trio close ends one
 #   trio rename <name>  give the session a name (shown in resume/close/welcome and the status bar; `trio rename`
 #                   shows it, `trio rename --clear` removes it; trio resume/close accept it too)
+#   trio add <name> "<command>" [--ask "<headless command>"] [--color <c>]   any command-line agent as a pane (and
+#                   for `team --lead <name>`): trio add aider "aider --yes" · trio remove <name> · trio agents lists them
 # One tmux window with Claude, Grok, Gemini, a local-model pane and a TEAM command strip, all in <dir>.
 # A CODEX pane is added when `codex` is installed (middle column under Grok; Gemini and the local model form the
 # right column). Without codex the layout is the classic Claude | Grok / Gemini / local one.
@@ -79,6 +81,12 @@ IN THE TEAM STRIP (bottom pane)
   lask "question" < file    one-shot answer from the local model (free) · lask -i to chat
   trio train                the cloud agents coach the local model on this repo (lessons, not weights)
   trio quota                how much of each subscription is used; team leads with the one that has room
+  team --in-pane "task"     the lead works in its own pane, where you can watch (TRIO_TEAM_IN_PANE=1 = always)
+
+YOUR OWN AGENTS
+  trio add aider "aider --yes"            one more pane for any command-line agent (new sessions)
+  trio add aider "aider --yes" --ask "aider --message-file {prompt_file} --yes"   also usable by team, headless
+  trio remove aider · trio agents         take one away · list built-in and added agents, installed or missing
 
 PANES
   trio layout "claude | codex grok | gemini local"   columns left to right, panes top to bottom
@@ -469,6 +477,10 @@ def agent_cmd(role, own_worktree, project=None):
         if not c:
             if lask_available():
                 c = "lask -i"
+    elif role in tc.custom_agents():
+        spec = tc.custom_agents()[role]
+        if tc.pane_command_ready(spec):
+            c = spec["pane"]
     return c
 
 
@@ -500,7 +512,9 @@ LABELS = {
 
 
 def default_label(role):
-    return LABELS.get(role, "")
+    if role in LABELS:
+        return LABELS[role]
+    return "%s · your agent (trio add)" % role.upper() if role in tc.custom_agents() else ""
 
 
 def color_pane(pane, role):
@@ -844,6 +858,128 @@ def welcome():
     return 0
 
 
+ADD_USAGE = ('usage: trio add <name> "<pane command>" [--ask "<headless command>"] [--color <colour>]\n'
+             '  trio add aider "aider --yes"\n'
+             '  trio add aider "aider --yes" --ask "aider --message-file {prompt_file} --yes"\n'
+             '  --ask says how team and the MCP tools run it without a pane: {prompt_file} is where the prompt file goes\n'
+             '  (leave it out and the prompt is sent on standard input). --color is #RRGGBB or a tmux colour name.')
+
+
+def add_cmd(args):
+    """trio add <name> "<command>" [--ask "<command>"] [--color <c>]: one more agent, saved for every new session."""
+    words, opts, i = [], {}, 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-h", "--help"):
+            out(ADD_USAGE)
+            return 0
+        key, eq, val = a.partition("=")
+        if key in ("--ask", "--color"):
+            if not eq:
+                i += 1
+                if i >= len(args):
+                    err("trio add: %s needs a value\n%s" % (a, ADD_USAGE))
+                    return 2
+                val = args[i]
+            opts[key[2:]] = val
+        elif a.startswith("-") and len(a) > 1:
+            err("trio add: unknown option %s\n%s" % (a, ADD_USAGE))
+            return 2
+        else:
+            words.append(a)
+        i += 1
+    if len(words) != 2:
+        err(ADD_USAGE)
+        return 2
+    name, command = words[0].lower(), words[1].strip()
+    problem = tc.check_agent_name(name)
+    if problem:
+        err("trio add: " + problem)
+        return 2
+    ask, color = opts.get("ask", "").strip(), opts.get("color", "").strip()
+    for what, text in (("the pane command", command), ("--ask", ask)):
+        if tc.CONTROL_RE.search(text):
+            err("trio add: %s must be one line without control characters" % what)
+            return 2
+    try:
+        first = shlex.split(command)
+    except ValueError as e:
+        err("trio add: the pane command is not valid shell words: %s" % e)
+        return 2
+    if not first:
+        err("trio add: the pane command is empty\n" + ADD_USAGE)
+        return 2
+    if ask:
+        try:
+            tc.custom_ask_argv(ask, "x")
+        except tc.UserError as e:
+            err("trio add: %s" % e)
+            return 2
+    if color and not tc.COLOR_RE.match(color):
+        err("trio add: '%s' is not a colour (use #RRGGBB or a tmux colour name such as green or colour208)" % color)
+        return 2
+    agents = tc.all_custom_agents()
+    verb = "updated" if name in agents else "added"
+    agents[name] = {"pane": command, "ask": ask, "color": color}
+    try:
+        tc.save_custom_agents(agents)
+    except OSError as e:
+        err("trio add: could not save %s: %s" % (tc.agents_file(), e))
+        return 1
+    out("%s %s: %s%s" % (verb, name, command, "  (headless: " + ask + ")" if ask else ""))
+    if not tc.which(first[0]):
+        err("note: %s is not installed (or not on PATH) here; its pane stays out of new sessions until it is." % first[0])
+    if native_windows():
+        err("note: panes for added agents are not on Windows yet; `team --lead %s` works%s." % (name, "" if ask else " once you give --ask"))
+    elif not ask:
+        out("  no --ask command: it gets a pane, but team and the MCP tools cannot run it. Add one with: trio add %s \"%s\" --ask \"...\"" % (name, command))
+    if not native_windows():
+        out("new sessions get its pane; a running session keeps its panes (open a new one with: trio --new)")
+    return 0
+
+
+def remove_cmd(args):
+    """trio remove <name>: forget an added agent. Panes already open keep running."""
+    if len(args) != 1 or args[0].startswith("-"):
+        err("usage: trio remove <name>")
+        return 2
+    name = args[0].lower()
+    agents = tc.all_custom_agents()
+    if name not in agents:
+        why = " (it is a built-in agent)" if name in tc.BUILTIN_ROLES else ""
+        err("trio remove: no added agent called '%s'%s. Added agents: %s" % (name, why, ", ".join(agents) or "none"))
+        return 1
+    del agents[name]
+    try:
+        tc.save_custom_agents(agents)
+    except OSError as e:
+        err("trio remove: could not save %s: %s" % (tc.agents_file(), e))
+        return 1
+    out("removed %s; sessions already open keep its pane until they are closed" % name)
+    return 0
+
+
+def agents_cmd(args):
+    """trio agents: the built-in agents and the ones added with `trio add`, installed or missing."""
+    out("built in")
+    for n in ("claude", "grok", "gemini", "codex"):
+        exe = tc.which(n)
+        out("  %-10s %-10s %s" % (n, "installed" if exe else "missing", tilde(exe) if exe else tc.install_hint(n)))
+    out("  %-10s %-10s %s" % ("local", "ready" if lask_available() else "no model", "free, on this machine"))
+    mine = tc.all_custom_agents()
+    out("")
+    out("added with trio add" + ("   (switched off: TRIO_AGENTS_OFF)" if not tc.custom_agents_enabled() else ""))
+    if not mine:
+        out('  none yet.  Try: trio add aider "aider --yes"')
+        return 0
+    for n, a in mine.items():
+        ok = tc.pane_command_ready(a)
+        color = a["color"] or tc.custom_fallback_color(n)
+        out("  %-10s %-10s pane: %s   headless: %s   colour: %s"
+            % (n, "installed" if ok else "missing", a["pane"], "yes" if a["ask"] else "no", color))
+    return 0
+
+
 def install_commands():
     body = ("Run the shell command `trio help` and show its output to the user exactly as printed, in a code block. "
             "If a question follows, answer it using that help text; otherwise do nothing else.")
@@ -1046,6 +1182,19 @@ def start_session(args):
         local_pane = split(gemini_pane, "-v", "50%")
         codex_pane = ""
 
+    # agents added with `trio add`: one pane each (an extra column; trio layout moves them), only when installed
+    custom_panes = []
+    after = local_pane
+    for cname, spec in tc.custom_agents().items():
+        if not tc.pane_command_ready(spec):
+            continue
+        pane = split(after, "-v", "50%") if len(custom_panes) else split(local_pane, "-h", "50%")
+        if not pane:
+            err("trio: no room for a pane for %s; make the window bigger or run `trio remove %s`" % (cname, cname))
+            continue
+        custom_panes.append((cname, pane, spec))
+        after = pane
+
     tmux("set-option", "-t", name, "mouse", "on")
     tmux("set-option", "-t", name, "@trio_layout", layout_id)
     tmux("set-option", "-t", name, "@trio_dir", directory)
@@ -1064,6 +1213,8 @@ def start_session(args):
         tmux("set-option", "-p", "-t", codex_pane, "@label", default_label("codex"))
     tmux("set-option", "-p", "-t", local_pane, "@label", default_label("local"))
     tmux("set-option", "-p", "-t", team_pane, "@label", default_label("team"))
+    for cname, pane, _ in custom_panes:
+        tmux("set-option", "-p", "-t", pane, "@label", default_label(cname))
 
     # roles let `trio layout` find the panes; it then applies the saved (or built-in) arrangement and keeps
     # the proportions when the terminal is resized or re-attached
@@ -1074,8 +1225,11 @@ def start_session(args):
         tmux("set-option", "-p", "-t", codex_pane, "@role", "codex")
     tmux("set-option", "-p", "-t", local_pane, "@role", "local")
     tmux("set-option", "-p", "-t", team_pane, "@role", "team")
+    for cname, pane, _ in custom_panes:
+        tmux("set-option", "-p", "-t", pane, "@role", cname)
     for pane, role in ((claude_pane, "claude"), (grok_pane, "grok"), (gemini_pane, "gemini"),
-                       (codex_pane, "codex"), (local_pane, "local"), (team_pane, "team")):
+                       (codex_pane, "codex"), (local_pane, "local"), (team_pane, "team")) + \
+            tuple((p, n) for n, p, _ in custom_panes):
         if pane:
             color_pane(pane, role)
     apply_layout(name)
@@ -1094,6 +1248,8 @@ def start_session(args):
         tmux("send-keys", "-t", codex_pane, "codex" + (" --worktree" if wt else ""), "C-m")
     if local_cmd:
         tmux("send-keys", "-t", local_pane, local_cmd, "C-m")
+    for cname, pane, spec in custom_panes:
+        tmux("send-keys", "-t", pane, spec["pane"], "C-m")
 
     # start-up chores are for projects; a plain session has nothing to train on yet
     if not plain:
@@ -1249,6 +1405,12 @@ def main(argv):
     if sub in ("layout", "swap", "save"):
         need_tmux("trio " + sub)
         run_helper("trio-layout", rest if sub == "layout" else [sub] + rest)
+    if sub == "add":
+        return add_cmd(rest)
+    if sub == "remove":
+        return remove_cmd(rest)
+    if sub == "agents":
+        return agents_cmd(rest)
     if sub == "quota":
         import trio_quota
         return trio_quota.main(rest)

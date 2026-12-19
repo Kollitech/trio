@@ -31,6 +31,18 @@ SWITCHABLE = ("grok", "codex", "gemini", "local")     # the lead's pane is never
 WINDOW = "agents"
 
 
+def known(agent):
+    """A built-in agent, or one added with `trio add`."""
+    if agent in AGENTS:
+        return True
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+        import trio_common
+        return agent in trio_common.all_custom_agents()
+    except Exception:
+        return False
+
+
 def tmux(*args):
     cmd = shlex.split(os.environ.get("TRIO_TMUX", "tmux")) + list(args)
     try:
@@ -120,7 +132,7 @@ def base_label(p, agent):
 
 
 def start(agent, pid, title):
-    if mode() == "off" or agent not in AGENTS:
+    if mode() == "off" or not known(agent):
         return 0
     me = os.environ.get("TMUX_PANE", "")
     session = session_of(me)
@@ -143,7 +155,7 @@ def start(agent, pid, title):
     base = base_label(target, agent)
     head = base.split(" · ")[0]
     set_label(target["id"], f"{head} · ▶ working: {title}", keep_original=None if target["label0"] else base)
-    if (mode() == "full" and agent in SWITCHABLE and not target["live"] and not target["active"]
+    if (mode() == "full" and agent != "claude" and not target["live"] and not target["active"]
             and target["id"] != me):
         cmd = " ".join(shlex.quote(x) for x in (sys.executable, os.path.realpath(sys.argv[0]), "view",
                                                session, agent, target["id"]))
@@ -168,7 +180,7 @@ def start(agent, pid, title):
 
 
 def end(agent, pid, rc):
-    if mode() == "off" or agent not in AGENTS:
+    if mode() == "off" or not known(agent):
         return 0
     session = session_of(os.environ.get("TMUX_PANE", ""))
     if not session:

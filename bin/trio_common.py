@@ -49,6 +49,11 @@ CONFIG_KEYS = (
     ("TRIO_STDIN_WAIT", "seconds gask/xask/cask wait for the first byte of piped input before going on without it (unset = wait for the end)"),
     ("TRIO_NAME_AGENTS", "0 = do not start Claude Code with the project name (claude -n <folder>)"),
     ("TRIO_MCP_TIMEOUT", "seconds a trio-mcp tool call may run before it is stopped"),
+    ("TRIO_QUOTA", "off = team ignores how much of each subscription is left (default: it checks and skips an agent that is nearly out)"),
+    ("TRIO_QUOTA_MAX", "percent of a limit at which team stops choosing an agent as lead (default 90)"),
+    ("TRIO_QUOTA_COOLDOWN", "hours to avoid an agent after a usage-limit error that names no reset time (default 1)"),
+    ("TRIO_TEST_CMD", "command team runs to test a build (default: detected from the repo)"),
+    ("TRIO_TEST_TIMEOUT", "seconds a build's test run may take (default 900)"),
 )
 
 
@@ -1215,6 +1220,12 @@ def oneshot(agent, prompt, cwd=None, timeout=600, live_title=None):
     or a 0600 file, never on the command line. live_title: shown in that agent's pane of a trio session."""
     log = live_begin(agent, live_title) if live_title else ""
     text, err = _oneshot(agent, prompt, cwd, timeout)
+    if err and not text:
+        try:                                  # a usage-limit failure: team avoids this agent for a while
+            import trio_quota
+            trio_quota.record_failure(agent, err)
+        except Exception:
+            pass
     live_finish(agent, log, text, err)
     return text, err
 

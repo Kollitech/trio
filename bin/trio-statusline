@@ -124,6 +124,16 @@ def main():
             limits.append(f"{label}:{value:.0f}%")
     if limits:
         parts.append(" ".join(limits))
+    rl = get("rate_limits")
+    if isinstance(rl, dict) and limits:      # keep what the CLI reported, so `team` can route by quota left
+        try:
+            sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+            import trio_quota
+            agent = trio_quota.detect_agent(data)
+            if agent:
+                trio_quota.save_rate_limits(agent, rl)
+        except Exception:
+            pass
 
     branch = get("workspace", "branch")
     if not branch and cwd:

@@ -78,6 +78,7 @@ IN THE TEAM STRIP (bottom pane)
   cask "question" < file    one-shot answer from Codex
   lask "question" < file    one-shot answer from the local model (free) · lask -i to chat
   trio train                the cloud agents coach the local model on this repo (lessons, not weights)
+  trio quota                how much of each subscription is used; team leads with the one that has room
 
 PANES
   trio layout "claude | codex grok | gemini local"   columns left to right, panes top to bottom
@@ -1248,6 +1249,9 @@ def main(argv):
     if sub in ("layout", "swap", "save"):
         need_tmux("trio " + sub)
         run_helper("trio-layout", rest if sub == "layout" else [sub] + rest)
+    if sub == "quota":
+        import trio_quota
+        return trio_quota.main(rest)
     if sub in ("setup", "doctor", "train", "mcp"):
         if sub == "doctor":
             sub, rest = "setup", ["--check"] + rest

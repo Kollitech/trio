@@ -49,6 +49,10 @@ try:   # shared settings file + lessons (installed next to this script); team st
     trio_common.apply_config()
 except ImportError:
     trio_common = None
+try:   # quota-aware routing; without it team routes exactly as before
+    import trio_quota
+except ImportError:
+    trio_quota = None
 
 AGENTS = ("claude", "grok", "gemini", "codex", "local")
 
@@ -178,6 +182,10 @@ def run_agent(agent, prompt, cwd, edit=False, label=""):
     pane = agent
     log = trio_common.live_begin(pane, f"team · {label or agent}") if trio_common is not None else ""
     text, err = _run_agent(agent, prompt, cwd, edit, label)
+    if err and not text and trio_quota is not None:
+        until = trio_quota.record_failure(agent, err)      # a usage-limit failure: avoid this agent for a while
+        if until:
+            say(f"{agent} reports a usage limit; avoiding it until {time.strftime('%H:%M', time.localtime(until))}")
     if log:
         trio_common.live_finish(pane, log, text, err)
     return text, err
@@ -608,6 +616,8 @@ def main():
     else:
         plan = route(task, bool(piped.strip()), cwd)
     plan = enforce(plan, task, args, bool(piped.strip()))
+    if trio_quota is not None and trio_quota.enabled():
+        plan = trio_quota.apply(plan, args.lead, args.reviewer, available)
     _write(run.dir / "route.json", json.dumps(plan, indent=2) + "\n")
     line = f"{plan['kind']}: lead {plan['lead']}, reviewer {plan['reviewer']}  ({plan.get('reason', '')}; routed by {plan['router']})"
     say("plan  " + line)
@@ -617,6 +627,9 @@ def main():
         print(line)
         for n in plan["notes"]:
             print("  " + n)
+        if trio_quota is not None and trio_quota.enabled():
+            print()
+            print(trio_quota.format_table(available))
         return 0
 
     if plan["kind"] == "build":

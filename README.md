@@ -130,6 +130,13 @@ the local model when Codex is installed) and the TEAM strip along the bottom; a 
 and every pane stays open as a shell when its agent exits. `trio project` outside a session opens the picker and starts a
 session.
 
+**New in 0.2.0, on Windows.**
+- Works natively: `trio quota`, quota routing, and `team --lead <added agent>`. Their tests run on the Windows
+  CI job.
+- Test runs after a build and `--pr`: should work natively too, but the end-to-end tests for them run only on
+  macOS and Linux.
+- Not yet: agents added with `trio add` get no Windows Terminal pane, and `team --in-pane` needs tmux (use WSL2).
+
 **What needs WSL2.** Everything that is built on tmux says so in one sentence and exits: `trio resume`, `close`,
 `rename`, `layout`, `swap`, `save`, `live`, switching project inside a session (a new window opens instead), the live
 view in the agent panes, the automatic training window and `TRIO_ON_START`. `trio help` marks them `[WSL2 only]`.
@@ -181,6 +188,7 @@ you can ask for it from inside an agent. It never replaces a command file you al
 | `trio setup [--yes] [--train] [--no-status]` | Detects your CLIs and local models, asks up to four questions (name, local model, background training, status rows), shows the change, writes the config, and prints the MCP add-commands. `--yes` takes every default but never turns on background training; `--train` is the explicit opt-in for that. With no terminal and no `--yes` it changes only the trio config, not your agents' settings. |
 | `trio doctor` | Same detection, changes nothing. Exit 0 when at least one cloud CLI and tmux are usable. |
 | `team "task"` | A router picks the kind of task, a lead with quota left and a reviewer. Builds run on their own branch with your tests; a reviewer from another model family checks the work and the lead revises once. `team -n "task"` shows the routing and the quota table; `--pr` opens a draft PR. |
+| `trio add <name> "<cmd>" [--ask "<cmd>"]` | Any command-line agent as one more pane, and (with `--ask`) as a lead or reviewer for `team`. `trio agents` lists them, `trio remove <name>` takes one away. |
 | `trio quota` | How much of each subscription is used (Claude, Codex, and cool-downs after a usage-limit error). |
 | `gask`, `xask`, `cask "question"` | One-shot, read-only answers from Gemini, Grok and Codex. Pipe a file in: `git diff | xask "review this"`. |
 | `lask "question"` | One-shot answer from your local model with its lessons injected. `lask -i` chats, `lask --lessons` shows what would be injected. |
@@ -289,8 +297,9 @@ gave. Agents are kept in `~/.config/trio/agents`, one `name = command` line each
 
 ## Use trio from your other agents (MCP)
 
-`trio-mcp` is a standard-library MCP server over stdio. It offers seven tools: `ask_gemini`, `ask_grok`, `ask_codex`,
-`ask_claude`, `ask_local`, `team_plan` and `team_run`. A tool whose CLI is not installed is not listed.
+`trio-mcp` is a standard-library MCP server over stdio. It offers eight tools: `ask_gemini`, `ask_grok`, `ask_codex`,
+`ask_claude`, `ask_local`, `ask_agent` (an agent added with `trio add --ask`), `team_plan` and `team_run`.
+A tool whose CLI is not installed is not listed. `team_plan` includes the quota table.
 Each call has a timeout (`TRIO_MCP_TIMEOUT`, default 600 s; `TRIO_MCP_TEAM_TIMEOUT` for `team_run`,
 default 3000 s), the child process is killed when it runs out, and output is capped at 100,000
 characters.
@@ -500,11 +509,15 @@ the agents running, `Ctrl-b 1` shows the `auto` window. Mouse click and scroll w
 
 ## Uninstall
 
+Installed with Homebrew: `brew uninstall trio && brew untap kolltiech/trio`. With pipx: `pipx uninstall trio-agents`.
+The settings folders listed below stay until you delete them.
+
 On Windows delete the same names with `.exe` (or `.cmd`) added (and `trio_*.py`) from `%USERPROFILE%\.local\bin` (or your `TRIO_BIN_DIR`), plus
 `%LOCALAPPDATA%\trio` (the clone made by the piped installer) and the settings folders listed below under `%USERPROFILE%`.
 Elsewhere, remove the scripts from your bin folder (`agents trio team gask xask cask lask trio-setup trio-train
 trio-mcp trio-statusline trio-layout trio-live` and the `trio_*.py` files), then `~/.config/trio`,
-`~/.local/share/trio`, `~/.local/state/trio` and `~/.team` if you want the settings, lessons and logs gone too.
+`~/.local/share/trio` (lessons and the quota numbers), `~/.local/state/trio` and `~/.team` (team's run logs) if you want them gone too.
+Agents added with `trio add` live in `~/.config/trio/agents`.
 Unregister the MCP server with `claude mcp remove trio` or by deleting it from the other agent's config.
 
 Two things trio added outside its own folders, if you used them: the status row in each agent's config

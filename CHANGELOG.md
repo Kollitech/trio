@@ -1,0 +1,41 @@
+# Changelog
+
+## 0.2.0 — 19 December 2026
+
+First tagged release.
+
+### Added
+- **Quota-aware routing.** `team` checks how much of each subscription is used before it picks a lead.
+  An agent at `TRIO_QUOTA_MAX` percent (default 90) of any limit it reports is skipped for the next
+  capable agent, and so is one that just hit a usage-limit error. The plan says why.
+  - Claude Code and Grok report usage through trio's status row.
+  - Codex keeps it in its own session files.
+  - `TRIO_QUOTA=off` turns the check off.
+- `trio quota` (and `--json`) prints how much each subscription is used. `team -n` and the MCP tool
+  `team_plan` show the same table.
+- **Builds end in git.** After a build, `team` runs the repo's tests (`TRIO_TEST_CMD`, or pytest,
+  unittest, npm, cargo, go or make, detected on their own) and sends failures back to the lead. The full
+  diff is saved in the run folder.
+- `team --pr` pushes the build branch and opens a draft pull request with `gh`. It refuses when the tests
+  fail (`--pr-anyway` overrides that) and never merges.
+- `team --in-pane` (or `TRIO_TEAM_IN_PANE=1`): inside a trio session, the lead and the reviewer work in
+  their own panes, where you can watch them, instead of as hidden background copies.
+- `trio add`, `trio remove`, `trio agents`: any command-line agent gets its own pane and colour.
+  - With `--ask` it can lead or review in `team` (`--lead <name>`).
+  - The new MCP tool `ask_agent` can call it.
+- Install with Homebrew (`brew install kolltiech/trio/trio`) or pipx
+  (`pipx install git+https://github.com/Kolltiech/trio`), besides the existing installers.
+- A GitHub Action, `Kolltiech/trio@v0.2.0`, that posts a review from Claude, Codex or Gemini on each pull
+  request ([docs/github-action.md](docs/github-action.md)).
+- `CONTRIBUTING.md`.
+
+### Changed
+- Each pane's border and name badge use its agent's colour (`TRIO_COLORS`).
+- The README opens with a short demo and the install commands.
+- Every team build gets its own worktree folder, even when two start in the same second.
+
+### Security
+- `SECURITY.md`, private vulnerability reporting, Dependabot alerts.
+- `--in-pane` writes its task file with owner-only permissions (0600) in a run folder only you can open
+  (0700), never follows a symlink when it reads an agent's report, and types nothing into a pane except
+  two file paths.

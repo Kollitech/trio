@@ -502,6 +502,28 @@ def default_label(role):
     return LABELS.get(role, "")
 
 
+def color_pane(pane, role):
+    """Give the pane its agent's colour (border + name badge), or clear it when colours are off."""
+    opts = tc.pane_color_options(role)
+    if opts:
+        for k, v in opts:
+            tmux("set-option", "-p", "-t", pane, k, v, quiet=True)
+    else:
+        for k in ("@color", "pane-border-style", "pane-active-border-style"):
+            tmux("set-option", "-p", "-u", "-t", pane, k, quiet=True)
+
+
+def recolor(session):
+    """Bring a running session's colours up to date (sessions started before colours, or TRIO_COLORS changed)."""
+    win = session + ":agents"
+    if not tmux_ok("set-option", "-w", "-t", win, "pane-border-format", tc.BORDER_FORMAT):
+        return
+    for line in tmux_out("list-panes", "-s", "-t", "=" + session + ":", "-F", "#{pane_id}|#{@role}").splitlines():
+        pane, _, role = line.partition("|")
+        if role:
+            color_pane(pane, role)
+
+
 def on_start(session, directory):
     """Start-up chores in their own window. TRIO_ON_START (your own script) wins; otherwise a repo with a
     local model and a teacher CLI gets a background training run when one is due."""
@@ -637,6 +659,7 @@ def project_cmd(args):
         tmux("respawn-pane", "-k", "-c", d, "-t", pane)
         tmux("set-option", "-p", "-t", pane, "@label", default_label(role))
         tmux("set-option", "-p", "-u", "-t", pane, "@label0", quiet=True)
+        color_pane(pane, role)
         c = agent_cmd(role, wt, os.path.basename(d.rstrip("/")))
         if c:
             tmux("send-keys", "-t", pane, c, "C-m")
@@ -707,6 +730,7 @@ def resume_cmd(args):
     if not target:
         err(problem)
         return 1
+    recolor(target)
     if os.environ.get("TMUX"):
         return tmux("switch-client", "-t", "=" + target)[0]
     return subprocess.call(["tmux", "attach-session", "-t", "=" + target])
@@ -935,6 +959,7 @@ def start_session(args):
     layout_id = "%dc" % LAYOUT if have_codex else str(LAYOUT)
 
     def attach():
+        recolor(name)
         if os.environ.get("TMUX"):
             return tmux("switch-client", "-t", "=" + name)[0]
         return subprocess.call(["tmux", "attach-session", "-t", "=" + name])
@@ -1027,7 +1052,7 @@ def start_session(args):
     tmux("set-option", "-t", name, "@trio_wt", "1" if wt else "0")
     tmux("set-option", "-t", name, "history-limit", "20000")
     tmux("set-option", "-w", "-t", name + ":agents", "pane-border-status", "top")
-    tmux("set-option", "-w", "-t", name + ":agents", "pane-border-format", " #{@label} ")
+    tmux("set-option", "-w", "-t", name + ":agents", "pane-border-format", tc.BORDER_FORMAT)
     tmux("set-option", "-w", "-t", name + ":agents", "allow-rename", "off")
 
     # agents overwrite the pane title, so the role label lives in a pane option instead
@@ -1048,6 +1073,10 @@ def start_session(args):
         tmux("set-option", "-p", "-t", codex_pane, "@role", "codex")
     tmux("set-option", "-p", "-t", local_pane, "@role", "local")
     tmux("set-option", "-p", "-t", team_pane, "@role", "team")
+    for pane, role in ((claude_pane, "claude"), (grok_pane, "grok"), (gemini_pane, "gemini"),
+                       (codex_pane, "codex"), (local_pane, "local"), (team_pane, "team")):
+        if pane:
+            color_pane(pane, role)
     apply_layout(name)
 
     # send-keys (not a pane command) so a pane drops back to a shell when its agent exits

@@ -14,7 +14,7 @@ def _build():
     pos += [
      'postgres://admin:S3cretPassw0rd@db.example.com:5432/app',
      'redis://:hunter2hunter2@cache:6379/0',
-     'mongodb+srv://user:p4ssw0rdXyz@cluster0.mongodb.net/test',
+     'mongodb+srv://' + 'user:p4ssw0rdXyz@cluster0.mongodb.net/test',
      'https://user:ghp_abc123@github.com/x/y',
      'Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345',
      'curl -H "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.sig"',

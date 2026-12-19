@@ -237,6 +237,49 @@ def truthy_off(value):
     return str(value).strip().lower() in ("0", "off", "false", "no", "never")
 
 
+
+# ---------- pane colours ---------------------------------------------------------------------------
+
+# One colour per agent: the pane's border and its name badge. TRIO_COLORS="grok=#ffffff codex=green" changes
+# some of them (24-bit hex or a tmux colour name/number); TRIO_COLORS=off turns colours off.
+PANE_COLORS = {
+    "claude": "#D97757",
+    "grok": "#D4D4D8",
+    "gemini": "#4285F4",
+    "codex": "#10A37F",
+    "local": "#A78BFA",
+    "team": "#FACC15",
+}
+COLOR_RE = re.compile(r"^(#[0-9A-Fa-f]{6}|colou?r[0-9]{1,3}|[a-z]{3,16})$")
+
+
+def pane_colors():
+    raw = env("TRIO_COLORS")
+    if truthy_off(raw):
+        return {}
+    out = dict(PANE_COLORS)
+    for item in raw.replace(",", " ").split():
+        k, _, v = item.partition("=")
+        k, v = k.strip().lower(), v.strip()
+        if k == "kai":
+            k = "local"
+        if k in out and COLOR_RE.match(v):
+            out[k] = v
+    return out
+
+
+def pane_color_options(role):
+    """tmux pane options that colour one agent's pane, as (name, value) pairs; empty when colours are off."""
+    c = pane_colors().get(role)
+    if not c:
+        return []
+    return [("@color", c), ("pane-border-style", "fg=" + c), ("pane-active-border-style", "fg=%s,bold" % c)]
+
+
+# the border label: a coloured badge when the pane has a colour, plain bold text otherwise
+BORDER_FORMAT = "#{?@color,#[fg=black#,bg=#{@color}#,bold],#[bold]} #{@label} #[default]"
+
+
 # ---------- local model (Ollama-compatible) -------------------------------------------------------
 
 def local_url():

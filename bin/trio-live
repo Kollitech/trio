@@ -156,6 +156,10 @@ def start(agent, pid, title):
         if viewer:
             tmux("set-option", "-p", "-t", viewer, "@role", agent)
             tmux("set-option", "-p", "-t", viewer, "@live", "1")
+            for opt in ("@color", "pane-border-style", "pane-active-border-style"):
+                val = tmux("show-options", "-pqv", "-t", target["id"], opt)
+                if val:
+                    tmux("set-option", "-p", "-t", viewer, opt, val)
             tmux("set-option", "-p", "-t", viewer, "@label0", base)
             tmux("set-option", "-p", "-t", viewer, "@label", f"{head} · ▶ working: {title}")
             tmux("swap-pane", "-d", "-s", viewer, "-t", target["id"])

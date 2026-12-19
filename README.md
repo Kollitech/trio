@@ -10,6 +10,10 @@ model reviews the work, and `--pr` opens a draft pull request.
 
 ![trio: team routes a task away from an agent that is out of quota, builds it in the Grok pane, runs the tests and opens a pull request](docs/img/demo.gif)
 
+*Recorded in a demo project. Claude is at 95% of its week, so Grok builds the change in its own pane, the
+tests run, Gemini reviews it and a draft PR opens. The agent panes run short stand-in scripts so the clip
+fits in 30 seconds; everything in the TEAM strip at the bottom is trio's real output.*
+
 ```sh
 brew install kolltiech/trio/trio        # or: pipx install git+https://github.com/Kolltiech/trio
 trio                                    # a session with every agent you have installed
@@ -246,6 +250,43 @@ team --pr "add a --json flag to the export command"     # ...then push the branc
 `--pr` needs `gh` and an `origin` remote. It refuses when tests fail (`--pr-anyway` overrides that), and it
 never merges anything.
 
+### Watch the work happen: `--in-pane`
+
+`team --in-pane "task"` (or `TRIO_TEAM_IN_PANE=1` in your config) does not start a hidden copy of the lead.
+Inside a trio session it types one line into the lead agent's own pane, asking it to do the task in a file
+and write its report to another file, and then waits for that report (`TRIO_PANE_TIMEOUT`, default 1800 s).
+You see the agent work, and you can step in. The reviewer does the same in its own pane. For builds the task
+file names the worktree, so the agent works there and not in your checkout.
+
+`team` falls back to the usual background run, with a note, when:
+- you are not in a trio session;
+- the agent has no pane, or its pane is at a shell prompt;
+- the lead is the local model;
+- the agent's pane is the one you are typing in.
+
+If an agent never writes its report, `team` stops waiting and does not start a second copy on the same
+files. Agents ask for permission in their pane as usual, so a pane that is waiting for your approval simply
+waits for you.
+
+### Add any CLI as an agent: `trio add`
+
+```sh
+trio add aider "aider --yes" --ask "aider --message-file {prompt_file} --yes" --color "#FF8800"
+trio agents            # built-in and added agents, and whether each is installed
+trio remove aider
+```
+
+An added agent gets its own pane in new sessions (an extra column), its own colour, and works with
+`trio layout`, `trio swap` and `trio live`. With `--ask` it can also work headlessly:
+- `team --lead aider` and `team --reviewer aider` use it;
+- the MCP tool `ask_agent` can call it.
+
+The prompt goes in a private temporary file: `{prompt_file}` is replaced by its path, and without the
+placeholder the prompt goes on stdin. Task text never reaches the command line or a shell. The router never
+picks an added agent on its own, and trio cannot make an added CLI read-only: it runs exactly the command you
+gave. Agents are kept in `~/.config/trio/agents`, one `name = command` line each, plus `name.ask` and
+`name.color` lines. `TRIO_AGENTS_OFF=1` ignores them. Windows Terminal sessions do not show added panes yet.
+
 ## Use trio from your other agents (MCP)
 
 `trio-mcp` is a standard-library MCP server over stdio. It offers seven tools: `ask_gemini`, `ask_grok`, `ask_codex`,
@@ -414,6 +455,14 @@ as data and never executed. **An environment variable of the same name always wi
 | `TRIO_LOCAL_CMD` | `lask -i` if a local model answers, else a shell | Command for the fourth (local) pane |
 | `TRIO_STDIN_WAIT` | unset (wait for the end of the input) | Seconds `gask`, `xask` and `cask` wait for the *first byte* of piped input before going on without it (they say so on stderr). Unset or `0`: always read to the end, however slow the producer; after 5 s of silence they print one line saying they are waiting. Once data has started it is always read to the end |
 | `TRIO_COLORS` | Claude orange, Grok light grey, Gemini blue, Codex green, local purple, TEAM yellow | Each agent's pane border and name badge get its colour. Change some with `TRIO_COLORS="grok=#ffffff codex=green"` (24-bit hex or a tmux colour name); `off` turns colours off. Running sessions pick up a change the next time you join them |
+| `TRIO_QUOTA` | on | `off` makes `team` ignore quota and route as before |
+| `TRIO_QUOTA_MAX` | `90` | An agent at this percent of any limit it reports is skipped as lead |
+| `TRIO_QUOTA_COOLDOWN` | `1` | Hours an agent is skipped after a usage-limit error that gives no reset time |
+| `TRIO_TEST_CMD` | detected | The command `team` runs as the repo's tests after a build |
+| `TRIO_TEST_TIMEOUT` | `900` | Seconds before that test run is stopped |
+| `TRIO_TEAM_IN_PANE` | off | `1` makes `--in-pane` the default inside a trio session |
+| `TRIO_PANE_TIMEOUT` | `1800` | Seconds `team --in-pane` waits for an agent's report |
+| `TRIO_AGENTS_OFF` | off | `1` ignores the agents added with `trio add` |
 | `TRIO_GEMINI_APPROVAL` | unset (Gemini asks before each edit or command) | `auto_edit` = the Gemini pane edits files without asking; `yolo` = it runs every tool, shell commands included, without asking. Only choose `yolo` if you are happy for Gemini to run any command your shell can |
 | `TRIO_NAME_AGENTS` | `1` | `0` = do not start Claude Code with the project name. By default a project session starts Claude as `claude -n <folder name>` (only if your Claude Code has that flag), so its prompt box and `/resume` list show the project |
 | `TRIO_ON_START` | unset | Command run once in a background `auto` window when a session is created (replaces auto-training) |

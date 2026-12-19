@@ -654,6 +654,10 @@ def flow_build(plan, task, cwd, run, rounds, in_place):
             say("note: uncommitted changes in this checkout are NOT included (the worktree starts from HEAD)")
         branch = f"team/{run.stamp}-{run.slug}"
         work = root.parent / f"{root.name}-team-{run.stamp}"
+        k = 2
+        while work.exists():             # two builds started in the same second must not share a folder
+            work = root.parent / f"{root.name}-team-{run.stamp}-{k}"
+            k += 1
         rc, out = git(root, "worktree", "add", "-q", "-b", branch, str(work), base)
         if rc != 0:
             return None, f"could not create worktree: {out}"

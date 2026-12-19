@@ -28,14 +28,23 @@ Options
   -n, --plan            show the routing and stop
   -C DIR                run in DIR (default: current folder)
   --kind K              draft | research | answer | review | build
-  --lead A              claude | grok | gemini | codex | local  (kai is accepted as an old name for local)
-  --reviewer A          claude | grok | gemini | codex | none
+  --lead A              claude | grok | gemini | codex | local, or an agent you added with `trio add` that has a
+                        headless (--ask) command; kai is accepted as an old name for local. The router never
+                        picks an added agent on its own, and one you name has no fall-back to another agent.
+  --reviewer A          claude | grok | gemini | codex | none | an added agent
   --no-review           skip the review step
   --rounds N            revision rounds after a FIX verdict (default 1, max 3)
   --in-place            build in the current folder instead of a new worktree
   --pr                  after a build: push the branch and open a DRAFT pull request (needs gh and an origin
                         remote; refused when the tests failed; never merges)
   --pr-anyway           like --pr, even when the tests failed
+  --in-pane             inside a trio session: send the work to the lead's own pane (where you can watch it)
+                        instead of a hidden background copy. team writes the task to a file in the run folder,
+                        types one line into that pane and waits for the report file (TRIO_PANE_TIMEOUT seconds,
+                        default 1800; Ctrl-C stops waiting, the agent may still be working). TRIO_TEAM_IN_PANE=1
+                        makes this the default. Falls back to the background copy, with a note, when you are not
+                        in a trio session, the agent has no pane, its pane is at a shell prompt or is the pane
+                        you are working in, or the lead is the local model.
   -q, --quiet           no progress lines
 
 Settings may also live in ${XDG_CONFIG_HOME:-~/.config}/trio/config (`trio setup`); an environment
@@ -62,6 +71,14 @@ except ImportError:
     trio_quota = None
 
 AGENTS = ("claude", "grok", "gemini", "codex", "local")
+
+
+def custom_agents():
+    """Agents added with `trio add` (name -> settings); none when trio_common is missing or they are switched off."""
+    try:
+        return trio_common.custom_agents() if trio_common is not None else {}
+    except Exception:
+        return {}
 
 
 def norm_agent(name):
@@ -147,7 +164,22 @@ def git_head():
     return trio_common.git_cmd() if trio_common is not None else ["git"]
 
 
+def custom_headless_ready(agent):
+    """An added agent can be run in the background when it has an --ask command whose program is installed."""
+    spec = custom_agents().get(agent)
+    if not spec or not spec.get("ask"):
+        return False
+    try:
+        import shlex
+        words = shlex.split(spec["ask"])
+    except ValueError:
+        return False
+    return bool(words) and _which(words[0]) is not None
+
+
 def available(agent):
+    if agent in custom_agents():
+        return custom_headless_ready(agent)
     return local_up() if agent == "local" else _which(agent) is not None
 
 
@@ -214,6 +246,9 @@ def _run_agent_inner(agent, prompt, cwd, edit=False, label=""):
     timeout = BUILD_TIMEOUT if edit else READ_TIMEOUT
     prompt = prompt.replace("@OWNER@", OWNER)
     label = label or agent
+    if agent in custom_agents():
+        with Ticker(label):
+            return trio_common.custom_oneshot(agent, prompt, cwd, timeout)
     if agent == "gemini":
         mode = "auto_edit" if edit else "plan"
         cmd = ["gemini", "--approval-mode", mode, "--skip-trust", "-o", "text", "-p",
@@ -276,11 +311,154 @@ def _run_agent_inner(agent, prompt, cwd, edit=False, label=""):
     return "", f"unknown agent {agent}"
 
 
+# ---------- work in the agent's own pane (--in-pane) ------------------------------------------
+
+IN_PANE = False
+CURRENT_RUN = None
+PANE_CALLS = [0]
+PANE_NOTED = set()
+PANE_TIMEOUT_MARK = "the pane did not finish"
+SHELLS = {"sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh", "nu", "pwsh", "powershell", "cmd", "login", "tmux"}
+
+
+def _tmux(*a):
+    """Run tmux (TRIO_TMUX names it, for tests); stdout without the trailing newline, or None on any failure."""
+    import shlex
+    cmd = shlex.split(os.environ.get("TRIO_TMUX", "tmux")) + list(a)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    return r.stdout.rstrip("\n") if r.returncode == 0 else None
+
+
+def pane_target(agent):
+    """(pane id, '') of the pane of `agent` in this trio session, or (None, why not)."""
+    if agent == "local":
+        return None, "the local model has no pane"
+    if not (os.environ.get("TMUX") or os.environ.get("TRIO_TMUX")):
+        return None, "not inside tmux"
+    me = os.environ.get("TMUX_PANE", "")
+    session = _tmux(*(("display-message", "-p", "-t", me) if me else ("display-message", "-p")), "#{session_name}")
+    if not session:
+        return None, "not inside tmux"
+    if not _tmux("show-options", "-qv", "-t", f"={session}:", "@trio_layout"):
+        return None, "this is not a trio session"
+    rows = _tmux("list-panes", "-t", f"={session}:agents", "-F",
+                 "#{pane_id}|#{@role}|#{pane_current_command}|#{pane_active}|#{window_active}|#{session_attached}|#{@live}") or ""
+    mine = [r.split("|") for r in rows.splitlines() if r.count("|") == 6 and r.split("|")[1] == agent]
+    if not mine:
+        return None, f"{agent} has no pane in this session"
+    shown = [r for r in mine if r[6] != "1"]
+    if not shown:
+        return None, f"{agent}'s pane is showing a background call right now"
+    pid, _, cmd, pane_active, win_active, attached, _live = shown[0]
+    if cmd.lstrip("-").lower() in SHELLS:
+        return None, f"{agent}'s pane is at a shell prompt (nothing is running in it)"
+    if pane_active == "1" and win_active == "1" and (attached or "0").isdigit() and int(attached or 0) > 0:
+        return None, f"{agent}'s pane is the one you are working in"
+    return pid, ""
+
+
+def _quote_path(p):
+    return '"%s"' % p if (" " in p or "\t" in p) else p
+
+
+def _pane_timeout():
+    try:
+        v = float(os.environ.get("TRIO_PANE_TIMEOUT", ""))
+    except ValueError:
+        return 1800.0
+    return v if v > 0 else 1800.0
+
+
+def _pane_poll():
+    try:
+        v = float(os.environ.get("TRIO_PANE_POLL", ""))
+    except ValueError:
+        return 1.0
+    return v if v > 0 else 1.0
+
+
+def run_in_pane(agent, pane, prompt, cwd, label):
+    """Hand the task to the agent's own pane and wait for its report file. -> (text, error). The error starts with
+    PANE_TIMEOUT_MARK when the wait ended without a report: the agent may still be working, so nothing else must
+    be started on the same files. An error that starts with 'fallback:' means nothing was sent."""
+    if CURRENT_RUN is None:
+        return "", "fallback: no run folder"
+    PANE_CALLS[0] += 1
+    stem = f"pane-{PANE_CALLS[0]:02d}-{agent}"
+    pfile, rfile = CURRENT_RUN.dir / f"{stem}.task.md", CURRENT_RUN.dir / f"{stem}.report.md"
+    body = (prompt.replace("@OWNER@", OWNER) +
+            f"\n\n## Where to work\nWork only in this folder (go there first): {cwd}\n"
+            f"The terminal you are in may have started in a different folder; ignore that.\n"
+            f"When you are finished, write your final report (the answer or summary, in plain text) to "
+            f"{rfile} and nothing else there. Write the file once, when you are done.\n")
+    _write(pfile, body)
+    _chmod600(pfile)
+    try:
+        if rfile.exists():
+            rfile.unlink()
+    except OSError:
+        pass
+    line = (f"Do the task in {_quote_path(str(pfile))}. When finished, write your final report to "
+            f"{_quote_path(str(rfile))} and nothing else there.")
+    if _tmux("send-keys", "-t", pane, "-l", line) is None:
+        return "", "fallback: could not type into the pane"
+    time.sleep(0.3)                        # let a TUI take the pasted text in before Enter
+    if _tmux("send-keys", "-t", pane, "Enter") is None:
+        return "", "fallback: could not type into the pane"
+    timeout, poll = _pane_timeout(), _pane_poll()
+    t0, last = time.time(), None
+    say(f"→ {agent}'s pane: {label}  (task {pfile}; waiting for {rfile.name}, up to {int(timeout)}s)")
+    try:
+        with Ticker(f"waiting for {agent} in its pane"):
+            while True:
+                time.sleep(poll)
+                try:
+                    size = rfile.stat().st_size
+                except OSError:
+                    size = -1
+                if size > 0 and size == last:        # there, not empty, and not still being written
+                    break
+                last = size if size > 0 else None
+                if time.time() - t0 > timeout:
+                    return "", (f"{PANE_TIMEOUT_MARK}: no report from {agent} within {int(timeout)}s. It may still "
+                                f"be working in its pane; {rfile} is where its report will appear.")
+    except KeyboardInterrupt:
+        print(f"\nteam: stopped waiting for {agent}. It may still be working in its pane; its report goes to {rfile}",
+              file=sys.stderr, flush=True)
+        raise
+    try:
+        text = (trio_common.read_text(rfile) if trio_common is not None else rfile.read_text(encoding="utf-8")).strip()
+    except OSError as e:
+        return "", f"could not read the report: {e}"
+    return (text, "") if text else ("", "the report file was empty")
+
+
 def run_with_fallback(agent, prompt, cwd, edit, label, exclude=()):
-    order = [agent] + [a for a in ("grok", "codex", "gemini", "claude") if a != agent and a not in exclude]
+    custom = agent in custom_agents()
+    # an agent you added is used only because you named it: there is no fall-back to another agent
+    order = [agent] if custom else [agent] + [a for a in ("grok", "codex", "gemini", "claude") if a != agent and a not in exclude]
     for a in order:
+        if IN_PANE:
+            pane, why = pane_target(a)
+            if pane:
+                text, err = run_in_pane(a, pane, prompt, cwd, label)
+                if text:
+                    return a, text
+                if not err.startswith("fallback:"):
+                    say(f"✗ {a} failed: {err[:300]}")
+                    if err.startswith(PANE_TIMEOUT_MARK):
+                        return agent, ""             # still working: never start a second copy on the same files
+                    continue
+                why = err[len("fallback:"):].strip()
+            if a not in PANE_NOTED:
+                PANE_NOTED.add(a)
+                say(f"note: {a} runs in the background (not in its pane): {why}")
         if not available(a):
-            say(f"{a} is not available, skipping")
+            say(f"{a} is not available, skipping" if not custom else
+                f"{a} has no headless command (--ask) and no usable pane, skipping")
             continue
         say(f"→ {a}: {label}")
         text, err = run_agent(a, prompt, cwd, edit=edit, label=f"{a} {label}")
@@ -810,8 +988,10 @@ def main():
     ap.add_argument("-n", "--plan", action="store_true")
     ap.add_argument("-C", dest="dir", default=".")
     ap.add_argument("--kind", choices=KINDS)
-    ap.add_argument("--lead", choices=AGENTS + ("kai",))
-    ap.add_argument("--reviewer", choices=("claude", "grok", "gemini", "codex", "none"))
+    mine = custom_agents()
+    ap.add_argument("--lead", choices=AGENTS + ("kai",) + tuple(mine))
+    ap.add_argument("--reviewer", choices=("claude", "grok", "gemini", "codex", "none") + tuple(mine))
+    ap.add_argument("--in-pane", action="store_true")
     ap.add_argument("--no-review", action="store_true")
     ap.add_argument("--rounds", type=int, default=1)
     ap.add_argument("--in-place", action="store_true")
@@ -823,6 +1003,8 @@ def main():
         print(__doc__.replace("@OWNER@", OWNER))
         return 0
     QUIET = args.quiet
+    global IN_PANE, CURRENT_RUN
+    IN_PANE = args.in_pane or (os.environ.get("TRIO_TEAM_IN_PANE", "").strip() not in ("", "0", "off", "false", "no"))
     args.lead = norm_agent(args.lead) or None
     cwd = Path(args.dir).resolve()
     if not cwd.is_dir():
@@ -833,7 +1015,13 @@ def main():
     full_task = task + (f"\n\n## Attached input\n{piped}" if piped.strip() else "")
     rounds = max(0, min(3, args.rounds))
 
+    for opt, who in (("--lead", args.lead), ("--reviewer", args.reviewer)):
+        if who in mine and not mine[who].get("ask") and not IN_PANE:
+            print(f"team: {who} has no headless command, so {opt} {who} needs --in-pane (or add one: "
+                  f"trio add {who} \"{mine[who]['pane']}\" --ask \"...\")", file=sys.stderr)
+            return 2
     run = Run(task)
+    CURRENT_RUN = run
     run.save("task", full_task)
     if args.kind and args.lead:
         plan = {"kind": args.kind, "lead": args.lead, "reviewer": args.reviewer or "none",

@@ -55,6 +55,9 @@ CONFIG_KEYS = (
     ("TRIO_QUOTA_COOLDOWN", "hours to avoid an agent after a usage-limit error that names no reset time (default 1)"),
     ("TRIO_TEST_CMD", "command team runs to test a build (default: detected from the repo)"),
     ("TRIO_TEST_TIMEOUT", "seconds a build's test run may take (default 900)"),
+    ("TRIO_TEAM_IN_PANE", "1 = team sends its work to the lead's own pane when it can (same as team --in-pane)"),
+    ("TRIO_PANE_TIMEOUT", "seconds team waits for an agent's report in its pane (default 1800)"),
+    ("TRIO_AGENTS_OFF", "1 = ignore the agents added with `trio add` (no extra panes, no headless use)"),
 )
 
 

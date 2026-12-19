@@ -1,7 +1,8 @@
 """trio-mcp: an MCP server (stdio, JSON-RPC 2.0, standard library only) that lets any MCP-capable agent
 ask the other agents installed on this machine.
 
-Tools: ask_gemini, ask_grok, ask_codex, ask_claude, ask_local (local model with lessons), team_plan, team_run.
+Tools: ask_gemini, ask_grok, ask_codex, ask_claude, ask_local (local model with lessons), ask_agent (an agent you
+added with `trio add ... --ask`), team_plan, team_run.
 Add it to your agent, for example:   claude mcp add --scope user trio -- trio-mcp
 
 Only protocol JSON goes to stdout; logs go to stderr. A tool whose CLI is not installed is not listed.
@@ -66,6 +67,16 @@ TOOLS = {
                      "reviewer": {"type": "string", "enum": ["claude", "grok", "gemini", "codex", "none"]}},
                   "required": ["task"]}),
 }
+ASK_AGENT_SCHEMA = {
+    "type": "object",
+    "properties": dict(ASK_SCHEMA["properties"], agent={
+        "type": "string", "description": "Name of an agent added with `trio add` (one that has an --ask command)."}),
+    "required": ["agent", "question"],
+}
+TOOLS["ask_agent"] = ("Ask a command-line agent that the user added to trio with `trio add <name> ... --ask ...`. "
+                      "Which ones exist is listed in this tool's `agent` description. The agent runs exactly as the "
+                      "user configured it, in the folder given, and trio cannot make it read-only. Do not send "
+                      "secrets, credentials, health data or customer data.", ASK_AGENT_SCHEMA)
 CLI_FOR = {"ask_gemini": "gemini", "ask_grok": "grok", "ask_codex": "codex", "ask_claude": "claude"}
 
 
@@ -82,9 +93,24 @@ def team_exe():
     return None if tc.is_windows() else tc.which("team")
 
 
+def askable_agents():
+    """Added agents that can be run headlessly: name -> settings."""
+    out = {}
+    for n, spec in tc.custom_agents().items():
+        try:
+            import shlex
+            words = shlex.split(spec.get("ask", ""))
+        except ValueError:
+            continue
+        if words and tc.which(words[0]):
+            out[n] = spec
+    return out
+
+
 def availability():
     """tool name -> None when usable, else a reason it is not."""
     out = {}
+    out["ask_agent"] = None if askable_agents() else "no agent added with `trio add --ask` is installed"
     for t, cli in CLI_FOR.items():
         out[t] = None if tc.which(cli) else f"{cli} is not installed"
     out["ask_local"] = None if tc.local_models(timeout=1) is not None else f"no local model answering at {tc.local_url()}"
@@ -95,7 +121,20 @@ def availability():
 
 def list_tools():
     av = availability()
-    return [{"name": n, "description": d, "inputSchema": s} for n, (d, s) in TOOLS.items() if av[n] is None]
+    tools = []
+    mine = sorted(askable_agents())
+    for n, (d, s) in TOOLS.items():
+        if av[n] is not None:
+            continue
+        if n == "ask_agent":
+            s = json.loads(json.dumps(s))
+            s["properties"]["agent"]["description"] += " Available now: " + ", ".join(mine) + "."
+        elif n == "team_run" and mine:
+            s = json.loads(json.dumps(s))
+            for k in ("lead", "reviewer"):
+                s["properties"][k]["enum"] = list(s["properties"][k]["enum"]) + mine
+        tools.append({"name": n, "description": d, "inputSchema": s})
+    return tools
 
 
 def _timeout(key="TRIO_MCP_TIMEOUT", default=600.0):
@@ -172,7 +211,15 @@ def call_tool(name, args):
     cwd, err = _cwd(args)
     if err:
         return err, True
-    if name in CLI_FOR or name == "ask_local":
+    if name in CLI_FOR or name in ("ask_local", "ask_agent"):
+        who = None
+        if name == "ask_agent":
+            who, err = _need(args, "agent")
+            if err:
+                return err, True
+            if who not in askable_agents():
+                return (f"`agent` must be one of: {', '.join(sorted(askable_agents())) or 'none'} "
+                        "(agents added with `trio add ... --ask`)"), True
         q, err = _need(args, "question")
         if err:
             return err, True
@@ -189,7 +236,7 @@ def call_tool(name, args):
                     {"role": "user", "content": prompt}]
             text, err = tc.local_chat(msgs, timeout=_timeout(), live_title=prompt)
         else:
-            text, err = tc.oneshot(CLI_FOR[name], prompt, cwd, _timeout(), live_title=prompt)
+            text, err = tc.oneshot(who or CLI_FOR[name], prompt, cwd, _timeout(), live_title=prompt)
         return (tc.cap_output(text), False) if text else (err or "no answer", True)
     task, err = _need(args, "task")
     if err:
@@ -201,8 +248,10 @@ def call_tool(name, args):
         for opt in ("kind", "lead", "reviewer"):
             v = args.get(opt)
             if v:
-                if v not in TOOLS["team_run"][1]["properties"][opt]["enum"]:
-                    return f"`{opt}` must be one of {TOOLS['team_run'][1]['properties'][opt]['enum']}", True
+                allowed = list(TOOLS["team_run"][1]["properties"][opt]["enum"]) + (
+                    sorted(askable_agents()) if opt in ("lead", "reviewer") else [])
+                if v not in allowed:
+                    return f"`{opt}` must be one of {allowed}", True
                 cmd += [f"--{opt}", v]
     cmd += ["--", task]
     timeout = _timeout("TRIO_MCP_TEAM_TIMEOUT", 3000.0) if name == "team_run" else _timeout("TRIO_MCP_TEAM_PLAN_TIMEOUT", 300.0)

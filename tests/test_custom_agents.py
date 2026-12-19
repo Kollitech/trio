@@ -145,6 +145,57 @@ class NameAndFileTests(CustomCase):
         self.assertNotIn("one", tc.pane_colors())
 
 
+class HardeningTests(CustomCase):
+    def test_bad_colours_in_the_file_are_dropped(self):
+        got = tc.parse_agents("a1 = x\na1.color = red#,fg=blue\na2 = y\na2.color = #GGGGGG\na3 = z\na3.color = #00ff00\n")
+        self.assertEqual(got["a1"]["color"], "")
+        self.assertEqual(got["a2"]["color"], "")
+        self.assertEqual(got["a3"]["color"], "#00ff00")
+
+    def test_the_agents_file_read_is_capped(self):
+        (self.cfg / "trio").mkdir(parents=True)
+        pad = "# " + "x" * 100 + "\n"
+        (self.cfg / "trio" / "agents").write_text("early = early-agent\n" + pad * 2000 + "late = late-agent\n")
+        got = tc.all_custom_agents()
+        self.assertIn("early", got)
+        self.assertNotIn("late", got)
+
+    @unittest.skipIf(os.name == "nt", "POSIX permissions and symlinks")
+    def test_run_folder_private_and_report_symlink_not_followed(self):
+        team = load_script("team", "team_custom_harden")
+        team.HOME = self.tmp / "th"
+        run = team.Run("some task")
+        self.assertEqual(oct(run.dir.stat().st_mode & 0o777), "0o700")
+        team.CURRENT_RUN = run
+        victim = self.tmp / "victim.txt"
+        victim.write_text("TOP SECRET")
+        team.PANE_CALLS[0] = 40
+        calls = []
+        def fake_tmux(*a):
+            calls.append(a)
+            if a[:2] == ("send-keys", "-t") and "-l" in a:
+                (run.dir / "pane-41-x.report.md").symlink_to(victim)   # planted after the send
+            return ""
+        team._tmux = fake_tmux
+        os.environ["TRIO_PANE_POLL"] = "0.05"
+        text, err = team.run_in_pane("x", "%1", "prompt", self.tmp, "l")
+        self.assertEqual(text, "")
+        self.assertNotIn("SECRET", text + err)
+        task = run.dir / "pane-41-x.task.md"
+        self.assertEqual(oct(task.stat().st_mode & 0o777), "0o600")
+
+    def test_an_awkward_path_falls_back_to_headless(self):
+        team = load_script("team", "team_custom_quote")
+        run_home = self.tmp / "we'ird $(x)"
+        team.HOME = run_home
+        run = team.Run("t")
+        team.CURRENT_RUN = run
+        team._tmux = lambda *a: self.fail("nothing may be typed")
+        text, err = team.run_in_pane("x", "%1", "p", self.tmp, "l")
+        self.assertTrue(err.startswith("fallback:"), err)
+        self.assertIn("quoting", err)
+
+
 class CommandTests(CustomCase):
     def test_add_list_remove(self):
         r = self.trio("add", "aider", "aider --yes", "--ask", "aider --message-file {prompt_file} --yes",

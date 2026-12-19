@@ -353,6 +353,8 @@ def parse_agents(text):
             extra.setdefault(name, {})[field] = v
     for name, fields in extra.items():
         if name in out:
+            if fields.get("color") and not COLOR_RE.match(fields["color"]):
+                fields = {k: v for k, v in fields.items() if k != "color"}      # a colour tmux would misread
             out[name].update(fields)
     return {n: a for n, a in out.items() if a["pane"]}
 
@@ -369,10 +371,14 @@ def serialize_agents(agents):
     return "\n".join(lines) + "\n"
 
 
+AGENTS_FILE_MAX = 64 * 1024
+
+
 def all_custom_agents():
     """Every agent in the file, whether or not custom agents are switched off."""
     try:
-        return parse_agents(read_text(agents_file()))
+        with open(str(agents_file()), "rb") as fh:
+            return parse_agents(fh.read(AGENTS_FILE_MAX).decode("utf-8-sig", "replace"))
     except OSError:
         return {}
 

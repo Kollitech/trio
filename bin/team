@@ -360,6 +360,9 @@ def pane_target(agent):
     return pid, ""
 
 
+PANE_PATH_OK = re.compile(r"^[A-Za-z0-9 ._/~:\\-]+$")
+
+
 def _quote_path(p):
     return '"%s"' % p if (" " in p or "\t" in p) else p
 
@@ -394,13 +397,18 @@ def run_in_pane(agent, pane, prompt, cwd, label):
             f"The terminal you are in may have started in a different folder; ignore that.\n"
             f"When you are finished, write your final report (the answer or summary, in plain text) to "
             f"{rfile} and nothing else there. Write the file once, when you are done.\n")
-    _write(pfile, body)
-    _chmod600(pfile)
     try:
-        if rfile.exists():
+        if pfile.exists():
+            pfile.unlink()
+        if rfile.exists() or rfile.is_symlink():
             rfile.unlink()
-    except OSError:
-        pass
+        fd = os.open(str(pfile), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)      # private from the first byte
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(body)
+    except OSError as e:
+        return "", f"fallback: could not write the task file: {e}"
+    if any(not PANE_PATH_OK.match(str(x)) for x in (pfile, rfile)):
+        return "", "fallback: a path needs more than simple quoting to type into a pane"
     line = (f"Do the task in {_quote_path(str(pfile))}. When finished, write your final report to "
             f"{_quote_path(str(rfile))} and nothing else there.")
     if _tmux("send-keys", "-t", pane, "-l", line) is None:
@@ -430,7 +438,13 @@ def run_in_pane(agent, pane, prompt, cwd, label):
               file=sys.stderr, flush=True)
         raise
     try:
-        text = (trio_common.read_text(rfile) if trio_common is not None else rfile.read_text(encoding="utf-8")).strip()
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(rfile), flags)
+        with os.fdopen(fd, "rb") as fh:
+            import stat as _stat
+            if not _stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                return "", "the report is not a regular file, so it was not read"
+            text = fh.read(2_000_000).decode("utf-8-sig", "replace").strip()
     except OSError as e:
         return "", f"could not read the report: {e}"
     return (text, "") if text else ("", "the report file was empty")
@@ -950,6 +964,10 @@ class Run:
         self.slug = re.sub(r"[^a-z0-9]+", "-", task.lower())[:32].strip("-") or "task"
         self.dir = HOME / "runs" / f"{time.strftime('%Y')}{self.stamp}-{self.slug}"
         self.dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(str(self.dir), 0o700)
+        except OSError:
+            pass
         self.info = {}
 
     def save(self, name, text):

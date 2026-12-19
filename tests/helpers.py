@@ -89,6 +89,19 @@ else:
 _SYSTEM_PATH = []
 
 
+def _cleanup(tmpdir):
+    """Remove a TemporaryDirectory. A process that is still exiting (a pane of a tmux server that was just
+    killed) can write one more file into it, so try again briefly before giving up quietly."""
+    import time
+    for _ in range(20):
+        try:
+            tmpdir.cleanup()
+            return
+        except OSError:
+            time.sleep(0.1)
+    shutil.rmtree(tmpdir.name, ignore_errors=True)
+
+
 def system_path():
     """PATH for the isolated tests: the system tools, but never a real tmux. Where tmux lives in /usr/bin
     (most Linux), a private folder of links to everything else in /usr/bin and /bin stands in for them,
@@ -105,7 +118,8 @@ def system_path():
             _SYSTEM_PATH.append(os.pathsep.join(dict.fromkeys(dirs)))
             return _SYSTEM_PATH[0]
         plain = "/usr/bin:/bin"
-        if not shutil.which("tmux", path=plain):
+        hidden = ("tmux", "gh")                 # a real tmux server or a real GitHub account: never from a test
+        if not any(shutil.which(h, path=plain) for h in hidden):
             _SYSTEM_PATH.append(plain)
         else:
             shadow = tempfile.mkdtemp(prefix="trio-syspath-")
@@ -118,7 +132,7 @@ def system_path():
                     continue
                 for n in names:
                     p = os.path.join(d, n)
-                    if n == "tmux" or n in seen or not os.access(p, os.X_OK) or os.path.isdir(p):
+                    if n in hidden or n in seen or not os.access(p, os.X_OK) or os.path.isdir(p):
                         continue
                     seen.add(n)
                     try:
@@ -275,8 +289,8 @@ class IsolatedCase(unittest.TestCase):
     def tearDown(self):
         os.environ.clear()
         os.environ.update(self._saved)
-        self._tmp.cleanup()
-        self._home.cleanup()
+        for d in (self._tmp, self._home):
+            _cleanup(d)
 
     def remove_stub(self, name):
         """Take a stub CLI off the PATH (all the files it is made of)."""

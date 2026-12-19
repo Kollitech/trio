@@ -516,6 +516,15 @@ class TmuxCase(CustomCase):
 
     def kill_server(self):
         subprocess.run([REAL_TMUX, "-L", self.sock, "-f", str(self.conf), "kill-server"], capture_output=True)
+        for _ in range(30):                   # kill-server returns before the panes have exited
+            if subprocess.run([REAL_TMUX, "-L", self.sock, "-f", str(self.conf), "has-session"],
+                              capture_output=True).returncode != 0:
+                break
+            time.sleep(0.1)
+
+    def tearDown(self):
+        self.kill_server()                    # before the temp HOME the panes write into is removed
+        super().tearDown()
 
     def t(self, *args):
         r = subprocess.run([REAL_TMUX, "-L", self.sock, "-f", str(self.conf), *args], capture_output=True, text=True)

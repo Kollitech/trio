@@ -756,7 +756,9 @@ class InPaneTests(TmuxCase):
         e.update(self.team_env(ids))
         p = subprocess.Popen([sys.executable, str(BIN / "team"), "--in-pane", "--lead", "grok", "--kind", "answer",
                               "--no-review", "q"], cwd=str(self.repo), env=e, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, text=True)
+                             stderr=subprocess.PIPE, text=True,
+                             # a suite started in the background inherits "ignore SIGINT", and Python then keeps it
+                             preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
         try:
             self.assertTrue(self.wait_for(lambda: self.fake_log.exists() and self.fake_log.read_text()))
             time.sleep(0.5)

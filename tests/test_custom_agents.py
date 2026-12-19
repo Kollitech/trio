@@ -224,6 +224,7 @@ class LayoutNamesTests(unittest.TestCase):
         spec = self.tl.default_spec(["claude", "grok", "gemini", "local", "aider", "goose"])
         self.assertEqual(self.tl.structure(spec), [["claude"], ["grok", "gemini", "local"], ["aider", "goose"]])
         self.assertAlmostEqual(sum(c["width"] for c in spec["columns"]), 100.0, places=1)
+        self.assertGreaterEqual(min(c["width"] for c in spec["columns"]), 15.0)     # the added column is not squeezed
 
     def test_only_added_agents(self):
         spec = self.tl.default_spec(["aider", "goose"])
@@ -783,7 +784,7 @@ class SixPaneSessionTests(TmuxCase):
         name = "ai-" + self.repo.name
         info = self.panes_info(name)
         self.assertEqual(sorted(p["role"] for p in info), ["aider", "claude", "codex", "gemini", "grok", "local", "team"])
-        out = os.environ.get("TRIO_CAPTURE_DIR")
+        out = os.environ.get("SIXPANE_CAPTURE_DIR")
         if out:
             aider = [p for p in info if p["role"] == "aider"][0]
             self.wait_for(lambda: "AIDERREADY" in "".join(self.t("capture-pane", "-p", "-t", aider["id"]).split()))

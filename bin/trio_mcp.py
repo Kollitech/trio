@@ -50,7 +50,7 @@ TOOLS = {
                   "it needs in `context`. Do not send secrets, credentials, health data or customer data "
                   "anyway: keep them out of prompts you hand to any tool.", ASK_SCHEMA),
     "team_plan": ("Show how `team` would route a task (kind, lead agent, reviewer) without running anything. "
-                  "Use before team_run to see who would do the work." + PRIVACY,
+                  "Use before team_run to see who would do the work. The answer also shows how much of each subscription is used." + PRIVACY,
                   {"type": "object", "properties": {
                       "task": {"type": "string", "description": "The task, in plain words."},
                       "cwd": {"type": "string", "description": "Absolute folder of the repo (default: server's folder)."}},

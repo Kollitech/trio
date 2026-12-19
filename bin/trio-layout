@@ -78,6 +78,9 @@ def default_spec(roles):
     if extra and len(extra) < len(roles):          # added agents: one more column; the built-in layout stays as it was
         spec = default_spec([r for r in roles if r in AGENTS])
         spec["columns"].append({"panes": [{"role": r} for r in extra]})
+        n = len(spec["columns"])                     # make room: the lead keeps 40%, the others share the rest
+        for i, c in enumerate(spec["columns"]):
+            c["width"] = 40.0 if i == 0 else 60.0 / (n - 1)
         return normalise(spec)
     lead = "claude" if "claude" in roles else roles[0]
     rest = [r for r in roles if r != lead]

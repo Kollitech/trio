@@ -140,6 +140,8 @@ def _epoch(value):
     if isinstance(value, str) and value.strip():
         import datetime
         text = value.strip().replace("Z", "+00:00")
+        # Python 3.9's fromisoformat takes only 3 or 6 fractional digits: pad or cut to 6
+        text = re.sub(r"\.(\d+)", lambda m: "." + (m.group(1) + "000000")[:6], text, count=1)
         try:
             d = datetime.datetime.fromisoformat(text)
         except ValueError:
@@ -356,12 +358,14 @@ def codex_windows(now):
                 rl = _find_rate_limits(json.loads(line))
             except ValueError:
                 continue
-            wins = parse_codex_rate_limits(rl, seen) if rl else {}
+            if not rl:
+                continue           # "rate_limits": null (or empty) says nothing; an earlier report may still be valid
+            wins = parse_codex_rate_limits(rl, seen)
             wins = {k: v for k, v in wins.items() if _valid(v, k, now)}
             if wins:
                 return {k: {"used": float(v["used"]), "seen_at": float(v["seen_at"]),
                             "resets_at": _num(v.get("resets_at"))} for k, v in wins.items()}
-            break          # the latest report in this file is stale or empty; an older one would be older still
+            break          # the latest real report in this file is stale; an older one would be older still
     return {}
 
 
@@ -425,9 +429,13 @@ def record_failure(agent, text, now=None):
         return None
 
 
+MAX_COOLDOWN_SECONDS = 8 * 86400
+
+
 def cooldowns(now=None):
     t = _now(now)
-    return {k: float(v) for k, v in _read_json(quota_dir() / "cooldown.json").items()
+    limit = t + MAX_COOLDOWN_SECONDS      # a hand-edited huge value must not break time formatting
+    return {k: min(float(v), limit) for k, v in _read_json(quota_dir() / "cooldown.json").items()
             if k in AGENTS and _num(v) is not None and float(v) > t}
 
 
@@ -470,9 +478,13 @@ def exhausted(st, limit=None, now=None):
     return ""
 
 
+# an agent that reports nothing is assumed to have room, but ranks behind one known to be under 10% used
+UNKNOWN_HEADROOM = 90.0
+
+
 def headroom(st):
     used, _ = worst(st)
-    return 100.0 if used is None else 100.0 - used
+    return UNKNOWN_HEADROOM if used is None else 100.0 - used
 
 
 def _clock(epoch, now):
@@ -547,6 +559,7 @@ def apply(plan, explicit_lead, explicit_reviewer, installed, now=None):
             else:
                 others = [a for g in REVIEWER_TIERS for a in g if a != plan["lead"] and installed(a)]
                 plan["reviewer"] = others[0] if others else "none"
+            notes.append("%s now leads, so %s reviews instead" % (plan["lead"], plan["reviewer"]))
         elif reason:
             if explicit_reviewer:
                 notes.append("warning: %s (you chose it with --reviewer, so it stays)" % reason)

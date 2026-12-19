@@ -2,22 +2,44 @@
 
 [![tests](https://github.com/Kolltiech/trio/actions/workflows/tests.yml/badge.svg)](https://github.com/Kolltiech/trio/actions/workflows/tests.yml)
 
-Run Claude Code, Grok Build, Gemini CLI and Codex side by side in one terminal, hand them a task with one
-command, let them call each other as MCP tools, and teach a free local model about your repo.
+**Use all the AI coding subscriptions you already pay for, from one terminal.**
 
-You bring the CLIs (already logged in to your own accounts). trio is glue: a tmux layout, a task
-router, an MCP server and a small lesson memory for a local Ollama model. It has no servers, no
-accounts and no dependencies beyond Python 3 and tmux.
+trio runs Claude Code, Codex, Gemini CLI and Grok side by side in tmux. `team "task"` hands the task to
+an agent that still has quota left. That agent builds it on its own branch and runs your tests, a second
+model reviews the work, and `--pr` opens a draft pull request.
+
+![trio: team routes a task away from an agent that is out of quota, builds it in the Grok pane, runs the tests and opens a pull request](docs/img/demo.gif)
+
+```sh
+brew install kolltiech/trio/trio        # or: pipx install git+https://github.com/Kolltiech/trio
+trio                                    # a session with every agent you have installed
+```
+
+- **Spends quota you have left.** When Claude is near its weekly limit, Grok or Codex leads instead, and
+  `team` says why. `trio quota` shows where each subscription stands.
+- **Finishes the job in git.** Each build runs on its own branch in a separate worktree. The agent runs
+  your tests and fixes failures, a model from a different company reviews the diff, and `--pr` opens a
+  draft pull request. Nothing is ever merged for you.
+- **Lets you watch the work.** With `--in-pane`, the task is typed into the agent's own pane, so you watch
+  Grok build it instead of a hidden copy.
+- **Works with any CLI.** `trio add aider "aider"` gives Aider (or any other CLI) its own pane, and `team`
+  can use it.
+- **Lets your agents call each other.** `trio-mcp` gives Claude Code, Codex, Gemini CLI, Grok and Cursor
+  tools to ask the others for help.
+- **Reviews pull requests in CI.** `uses: Kolltiech/trio@v0.2.0` posts a cross-model review on every PR
+  ([setup](docs/github-action.md)).
+
+You bring the CLIs, already logged in to your own accounts. trio needs no servers, no accounts and no
+dependencies beyond Python 3 and tmux.
 
 ![A trio session: Claude on the left, Grok, Codex, Gemini and the local model on the right, the TEAM strip at the bottom](docs/img/session.png)
 
-*One trio session. The screenshots on this page come from a demo project; the agent panes show placeholder
-text where each real CLI starts.*
-
 ## Quick start
 
-```
-curl -fsSL https://raw.githubusercontent.com/Kolltiech/trio/main/install.sh | sh
+```sh
+brew install kolltiech/trio/trio                          # macOS / Linux with Homebrew
+pipx install git+https://github.com/Kolltiech/trio        # anywhere with Python 3.9+
+curl -fsSL https://raw.githubusercontent.com/Kolltiech/trio/main/install.sh | sh   # no package manager
 trio setup
 trio
 ```
@@ -154,7 +176,8 @@ you can ask for it from inside an agent. It never replaces a command file you al
 | `trio [-w] [--fresh] [--new] [dir or name]` | Opens a tmux session with Claude, Grok, Gemini, Codex (only when `codex` is installed), a local-model pane and a command strip. A pane whose CLI is missing is a plain shell. With Codex the right half is two columns (Grok over Codex, Gemini over the local model); without it the layout is Claude | Grok / Gemini / local. Bare `trio` always starts a new session where you are. `trio name` finds a folder by name under `TRIO_REPOS` and re-joins its session if one is running; `--new` opens a second session beside it and `--fresh` replaces it. `-w` gives Grok, Gemini and Codex (`codex --worktree`) their own git worktrees so two agents never edit one checkout. |
 | `trio setup [--yes] [--train] [--no-status]` | Detects your CLIs and local models, asks up to four questions (name, local model, background training, status rows), shows the change, writes the config, and prints the MCP add-commands. `--yes` takes every default but never turns on background training; `--train` is the explicit opt-in for that. With no terminal and no `--yes` it changes only the trio config, not your agents' settings. |
 | `trio doctor` | Same detection, changes nothing. Exit 0 when at least one cloud CLI and tmux are usable. |
-| `team "task"` | A router picks the kind of task, a lead and a reviewer. The lead works headlessly, a reviewer from another model family checks it, the lead revises once. `team -n "task"` shows the routing only. |
+| `team "task"` | A router picks the kind of task, a lead with quota left and a reviewer. Builds run on their own branch with your tests; a reviewer from another model family checks the work and the lead revises once. `team -n "task"` shows the routing and the quota table; `--pr` opens a draft PR. |
+| `trio quota` | How much of each subscription is used (Claude, Codex, and cool-downs after a usage-limit error). |
 | `gask`, `xask`, `cask "question"` | One-shot, read-only answers from Gemini, Grok and Codex. Pipe a file in: `git diff | xask "review this"`. |
 | `lask "question"` | One-shot answer from your local model with its lessons injected. `lask -i` chats, `lask --lessons` shows what would be injected. |
 | `trio train` | Practice tasks, graded by the cloud CLIs, saved as lessons (see Training). |
@@ -178,6 +201,50 @@ you can ask for it from inside an agent. It never replaces a command file you al
 
 `--lead`, `--reviewer`, `--kind`, `--no-review` and `--rounds` override it. Every run is logged under
 `~/.team/runs/`.
+
+### Quota: let the agent with room left do the work
+
+`team` checks how much of each subscription is used before it picks a lead. An agent at `TRIO_QUOTA_MAX`
+percent (default 90) of any limit it reports, or one that just returned a usage-limit error, is skipped for
+the next capable agent, and the plan says so:
+
+```
+$ team -n "add rate limiting to the login endpoint"
+build: lead grok, reviewer gemini
+  claude at 95% of its weekly limit → grok leads
+
+quota   an agent at 90% or more is skipped as lead
+  claude  5h 40%       weekly 95%   seen 2m ago  · skipped as lead
+  codex   5h 12%       weekly 30%   seen 3s ago
+  grok    no data
+  gemini  no data
+```
+
+`trio quota` prints the same table (`--json` for scripts). The numbers come from what each CLI already
+reports:
+- **Claude Code** and **Grok** report usage through trio's status row, which `trio setup` turns on.
+- **Codex** records usage in its own session files.
+- **Any agent** that returns a rate-limit or usage-limit error is paused until the reset time in the
+  error, or for `TRIO_QUOTA_COOLDOWN` hours (default 1).
+
+An agent with no data counts as available. `--lead` and `--reviewer` are never overridden; you only get a
+warning. `TRIO_QUOTA=off` turns the whole check off.
+
+### Builds end in a branch, tests and a pull request
+
+A build runs on a new `team/...` branch in its own worktree, so your checkout is never touched. After the
+lead's change, `team` runs the repo's tests. It uses `TRIO_TEST_CMD` if set, otherwise it finds pytest,
+unittest, `npm test`, `cargo test`, `go test` or `make test` on its own. Failing tests go back to the lead
+to fix, even when the reviewer passed the change. The result shows the tests, the reviewer's verdict and
+the diff stat, and the full diff is saved in the run folder.
+
+```sh
+team "add a --json flag to the export command"          # branch + tests + cross-model review
+team --pr "add a --json flag to the export command"     # ...then push the branch and open a DRAFT PR
+```
+
+`--pr` needs `gh` and an `origin` remote. It refuses when tests fail (`--pr-anyway` overrides that), and it
+never merges anything.
 
 ## Use trio from your other agents (MCP)
 
@@ -398,7 +465,7 @@ Two things trio added outside its own folders, if you used them: the status row 
 
 ## Status
 
-Small tooling, shared as-is. The CLIs it drives change their flags often; if a step fails, check
+The CLIs trio drives change their flags often; if a step fails, check
 `claude --help`, `grok --help`, `gemini --help` and `codex exec --help` against the commands in `bin/team` and
 `bin/trio_common.py`. Run the tests with `python3 -m unittest discover -s tests` (standard library
 only; the cloud CLIs and Ollama are stubbed).

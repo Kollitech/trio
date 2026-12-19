@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trio-agents"
+version = "0.2.0"
+description = "Run Claude Code, Grok, Gemini CLI and Codex side by side in tmux, route tasks between them, and spread work across the subscriptions you already pay for."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.9"
+dependencies = []
+keywords = ["claude", "claude-code", "codex", "gemini", "grok", "tmux", "ai-agents", "mcp", "multi-agent"]
+classifiers = [
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: Microsoft :: Windows",
+  "Programming Language :: Python :: 3",
+  "Topic :: Software Development",
+]
+
+[project.urls]
+Homepage = "https://github.com/Kolltiech/trio"
+Issues = "https://github.com/Kolltiech/trio/issues"
+
+[project.scripts]
+trio = "trio_entry:main"

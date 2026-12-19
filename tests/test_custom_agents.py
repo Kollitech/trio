@@ -444,8 +444,13 @@ class TmuxCase(CustomCase):
     def setUp(self):
         super().setUp()
         self.sock = "trio-custom-%d-%d" % (os.getpid(), id(self) % 100000)
+        # panes run a plain /bin/sh (not the user's login shell: its start-up files put the real agent CLIs
+        # ahead of the stubs on PATH, and a test must never start a real agent)
+        self.conf = self.tmp / "tmux.conf"
+        self.conf.write_text('set -g default-command "/bin/sh"\n')
         wrapper = self.stubdir / "tmux"
-        wrapper.write_text("#!/bin/sh\nexec %s -L %s -f /dev/null \"$@\"\n" % (shlex.quote(REAL_TMUX), self.sock))
+        wrapper.write_text("#!/bin/sh\nexec %s -L %s -f %s \"$@\"\n"
+                           % (shlex.quote(REAL_TMUX), self.sock, shlex.quote(str(self.conf))))
         wrapper.chmod(0o755)
         self.addCleanup(self.kill_server)
         self.fake = self.tmp / "fakeagent.py"
@@ -458,10 +463,10 @@ class TmuxCase(CustomCase):
         os.environ["TRIO_LIVE"] = "off"
 
     def kill_server(self):
-        subprocess.run([REAL_TMUX, "-L", self.sock, "-f", "/dev/null", "kill-server"], capture_output=True)
+        subprocess.run([REAL_TMUX, "-L", self.sock, "-f", str(self.conf), "kill-server"], capture_output=True)
 
     def t(self, *args):
-        r = subprocess.run([REAL_TMUX, "-L", self.sock, "-f", "/dev/null", *args], capture_output=True, text=True)
+        r = subprocess.run([REAL_TMUX, "-L", self.sock, "-f", str(self.conf), *args], capture_output=True, text=True)
         return r.stdout.rstrip("\n")
 
     def fake_cmd(self, mode="ok", name="fake"):
@@ -500,7 +505,7 @@ class TmuxCase(CustomCase):
         self.assertTrue(self.wait_for(lambda: "ready" in self.t("capture-pane", "-p", "-t", ids[role])))
 
     def team_env(self, ids, **extra):
-        env = dict(TMUX_PANE=ids["team"], TRIO_TMUX="tmux", TRIO_TEAM_IN_PANE="")
+        env = dict(TMUX_PANE=ids["team"], TRIO_TMUX="tmux")
         env.update(extra)
         return env
 
@@ -538,7 +543,7 @@ class SessionTests(TmuxCase):
         self.assertNotIn("goose", info)                                   # not installed: no pane
         for role in ("claude", "grok", "gemini", "codex", "local", "team"):
             self.assertIn(role, info)
-        self.assertTrue(self.wait_for(lambda: "aider ready" in self.t("capture-pane", "-p", "-t", info["aider"]["id"])))
+        self.assertTrue(self.wait_for(lambda: "aiderready" in "".join(self.t("capture-pane", "-p", "-t", info["aider"]["id"]).split())))
 
     def test_default_session_is_the_same_without_added_agents(self):
         r, name = self.start_session()
@@ -701,11 +706,11 @@ class InPaneTests(TmuxCase):
         self.assert_headless(r, "shell prompt")
 
     def test_fallback_pane_the_attached_client_is_working_in(self):
-        ids = self.make_session({"claude": None, "grok": self.fake_cmd()})
+        ids = self.make_session({"claude": None, "grok": self.fake_cmd("ok", "grok")})
         self.ready(ids, "grok")
         self.t("select-pane", "-t", ids["grok"])
         # a control-mode client attaches without a terminal: the session now has a client
-        client = subprocess.Popen([REAL_TMUX, "-L", self.sock, "-f", "/dev/null", "-C", "attach", "-t", "=s:"],
+        client = subprocess.Popen([REAL_TMUX, "-L", self.sock, "-f", str(self.conf), "-C", "attach", "-t", "=s:"],
                                   stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             self.assertTrue(self.wait_for(lambda: self.t("display-message", "-p", "-t", "=s:", "#{session_attached}") == "1"))
@@ -781,7 +786,7 @@ class SixPaneSessionTests(TmuxCase):
         out = os.environ.get("TRIO_CAPTURE_DIR")
         if out:
             aider = [p for p in info if p["role"] == "aider"][0]
-            self.wait_for(lambda: "AIDER READY" in self.t("capture-pane", "-p", "-t", aider["id"]))
+            self.wait_for(lambda: "AIDERREADY" in "".join(self.t("capture-pane", "-p", "-t", aider["id"]).split()))
             order = sorted(info, key=lambda p: (int(p["left"]), int(p["top"])))
             lines = ["session %s, window 200x50" % name]
             for p in order:

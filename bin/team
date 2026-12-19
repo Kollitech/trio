@@ -33,10 +33,17 @@ Options
   --no-review           skip the review step
   --rounds N            revision rounds after a FIX verdict (default 1, max 3)
   --in-place            build in the current folder instead of a new worktree
+  --pr                  after a build: push the branch and open a DRAFT pull request (needs gh and an origin
+                        remote; refused when the tests failed; never merges)
+  --pr-anyway           like --pr, even when the tests failed
   -q, --quiet           no progress lines
 
 Settings may also live in ${XDG_CONFIG_HOME:-~/.config}/trio/config (`trio setup`); an environment
 variable of the same name wins.
+Quota: team asks which subscription still has room (`trio quota` shows the numbers) and swaps a lead that is at
+TRIO_QUOTA_MAX % (default 90) or cooling down after a usage-limit error; TRIO_QUOTA=off turns that off.
+Builds: the repo's tests run after the build and after each fix round (TRIO_TEST_CMD, TRIO_TEST_TIMEOUT);
+failing tests are sent back to the builder like review findings. The full diff is saved in the run folder.
 Env: TEAM_OWNER (your name, used in the rules given to agents), TEAM_CLAUDE_MODEL (default sonnet),
 TEAM_LOCAL_URL / TEAM_LOCAL_MODEL (Ollama endpoint and model for the local model; default http://127.0.0.1:11434, qwen2.5-coder), TEAM_HOME (default ~/.team). Every run is logged under
 ~/.team/runs/<time>-<slug>/.
@@ -404,6 +411,192 @@ def git(cwd, *a):
     return r.returncode, r.stdout.strip()
 
 
+TEST_TAIL_LINES = 80
+
+
+def _test_timeout():
+    try:
+        v = float(os.environ.get("TRIO_TEST_TIMEOUT", ""))
+    except ValueError:
+        return 900.0
+    return v if v > 0 else 900.0
+
+
+def _has(path):
+    return Path(path).exists()
+
+
+def _py_tests_exist(work):
+    work = Path(work)
+    for d in ("tests", "test"):
+        if (work / d).is_dir() and (any((work / d).glob("test_*.py")) or any((work / d).glob("*_test.py"))):
+            return True
+    return any(work.glob("test_*.py")) or any(work.glob("*_test.py"))
+
+
+def _npm_test_script(work):
+    try:
+        data = json.loads(Path(work, "package.json").read_text(encoding="utf-8", errors="replace"))
+        script = str(((data.get("scripts") or {}) if isinstance(data, dict) else {}).get("test") or "").strip()
+    except (OSError, ValueError, AttributeError):
+        return ""
+    if not script or re.search(r"no test specified", script, re.I):      # what `npm init` writes
+        return ""
+    return script
+
+
+def detect_test_cmd(work):
+    """(display text, how to run it) for the repo's tests, or None. TRIO_TEST_CMD wins; then, in order: pytest,
+    unittest, npm, cargo, go, make. `how` is an argv list, or a string run by the shell (TRIO_TEST_CMD)."""
+    custom = (os.environ.get("TRIO_TEST_CMD") or "").strip()
+    if custom:
+        return custom, custom
+    work = Path(work)
+    py = sys.executable or "python3"
+    if _py_tests_exist(work):
+        import importlib.util
+        if importlib.util.find_spec("pytest") is not None:
+            return "python3 -m pytest -q", [py, "-m", "pytest", "-q"]
+        if (work / "tests").is_dir() and any((work / "tests").glob("test_*.py")):
+            return "python3 -m unittest discover -s tests", [py, "-m", "unittest", "discover", "-s", "tests"]
+    if _npm_test_script(work) and _which("npm"):
+        return "npm test", ["npm", "test"]
+    if _has(work / "Cargo.toml") and _which("cargo"):
+        return "cargo test", ["cargo", "test"]
+    if _has(work / "go.mod") and _which("go"):
+        return "go test ./...", ["go", "test", "./..."]
+    mk = work / "Makefile"
+    if mk.is_file() and _which("make"):
+        try:
+            if re.search(r"^test\s*:", mk.read_text(encoding="utf-8", errors="replace"), re.M):
+                return "make test", ["make", "test"]
+        except OSError:
+            pass
+    return None
+
+
+def run_tests(work):
+    """Run the repo's tests in `work`. -> {"cmd", "status": PASS|FAIL|none, "tail", "seconds"}."""
+    found = detect_test_cmd(work)
+    if not found:
+        return {"cmd": "", "status": "none", "tail": "", "seconds": 0}
+    shown, how = found
+    t0 = time.time()
+    timeout = _test_timeout()
+    if isinstance(how, str):
+        how = ["cmd", "/c", how] if os.name == "nt" else ["sh", "-c", how]
+    say(f"running tests: {shown}")
+    if trio_common is not None:
+        with Ticker("tests"):
+            out, err, rc = trio_common.run_command(how, None, str(work), timeout)
+        text = (out or "") + (("\n" + err) if err and err.strip() else "")
+        if rc is None:
+            return {"cmd": shown, "status": "FAIL", "seconds": int(time.time() - t0),
+                    "tail": _tail(text + f"\n(stopped: {err})")}
+    else:
+        try:
+            r = subprocess.run(how, cwd=str(work), capture_output=True, text=True, timeout=timeout,
+                               stdin=subprocess.DEVNULL)
+            text, rc = (r.stdout or "") + "\n" + (r.stderr or ""), r.returncode
+        except subprocess.TimeoutExpired:
+            return {"cmd": shown, "status": "FAIL", "seconds": int(time.time() - t0),
+                    "tail": f"timed out after {timeout:g}s"}
+        except OSError as e:
+            return {"cmd": shown, "status": "FAIL", "seconds": 0, "tail": f"could not run: {e}"}
+    return {"cmd": shown, "status": "PASS" if rc == 0 else "FAIL", "seconds": int(time.time() - t0),
+            "tail": "" if rc == 0 else _tail(text)}
+
+
+def _tail(text, lines=TEST_TAIL_LINES):
+    return "\n".join((text or "").strip().splitlines()[-lines:])
+
+
+def tests_section(res):
+    if not res:
+        return ["## Tests", "not run"]
+    if res["status"] == "none":
+        return ["## Tests", "no tests found"]
+    out = ["## Tests", f"{res['cmd']}  →  {res['status']} ({res['seconds']}s)"]
+    if res["status"] == "FAIL" and res["tail"]:
+        out += ["```", res["tail"], "```"]
+    return out
+
+
+ATTRIBUTION = re.compile(r"co-authored-by|generated (?:with|by)|^\s*🤖", re.I)
+
+
+def clean_body(text):
+    """A pull-request body carries no attribution lines, whoever wrote them."""
+    return "\n".join(l for l in (text or "").splitlines() if not ATTRIBUTION.search(l))
+
+
+def _run_plain(cmd, cwd, timeout=300):
+    """-> (rc, stdout+stderr text). Used for git push and gh."""
+    try:
+        r = subprocess.run(cmd, cwd=str(cwd), capture_output=True, encoding="utf-8", errors="replace",
+                           stdin=subprocess.DEVNULL, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 124, f"timed out after {timeout}s"
+    except OSError as e:
+        return 127, str(e)
+    return r.returncode, ((r.stdout or "") + (r.stderr or "")).strip()
+
+
+def pr_preflight(cwd, args):
+    """Reasons --pr cannot work, found before any agent is paid to build. '' when it can."""
+    if args.in_place:
+        return "--pr needs a worktree branch; it cannot be combined with --in-place"
+    if _which("gh") is None:
+        return "--pr needs the GitHub CLI (`gh`), which is not installed"
+    rc, root = git(cwd, "rev-parse", "--show-toplevel")
+    if rc != 0:
+        return "--pr needs a git repo"
+    rc, url = git(root, "remote", "get-url", "origin")
+    if rc != 0 or not url:
+        return "--pr needs a remote called origin to push to, and this repo has none"
+    return ""
+
+
+def open_pull_request(info, task, args):
+    """Push the team branch and open a DRAFT pull request. Never merges. -> (message for the output, error)."""
+    if args.in_place or not info.get("branch"):
+        return "", "no worktree branch to push (--in-place)"
+    tests = info.get("tests") or {}
+    if tests.get("status") == "FAIL" and not args.pr_anyway:
+        return "", "the tests failed, so no pull request was opened (use --pr-anyway to open one regardless)"
+    if _which("gh") is None:
+        return "", "the GitHub CLI (`gh`) is not installed"
+    work, branch, base = info["work"], info["branch"], info["base"]
+    rc, n = git(work, "rev-list", "--count", f"{base}..HEAD")
+    if rc != 0 or not n.strip().isdigit() or int(n) == 0:
+        return "", "the branch has no commits (the agent left its work uncommitted), so there is nothing to open a pull request for"
+    rc, url = git(work, "remote", "get-url", "origin")
+    if rc != 0 or not url:
+        return "", "no remote called origin to push to"
+    rc, out = _run_plain(git_head() + ["-C", str(work), "push", "-u", "origin", branch], work)
+    if rc != 0:
+        return "", f"git push failed: {out[-400:]}"
+    title = (task.strip().splitlines() or ["team build"])[0].strip()[:72] or "team build"
+    body = clean_body("\n".join(
+        [info.get("report", ""), ""] + tests_section(tests) +
+        ["", "## Review", info.get("verdict_line") or "not reviewed", "",
+         "Opened as a draft by `team`. Review before merging; nothing here was merged or deployed."]))
+    fd, bodyfile = tempfile.mkstemp(prefix="team_pr_", suffix=".md")
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(body + "\n")
+    try:
+        rc, out = _run_plain(["gh", "pr", "create", "--draft", "--title", title, "--body-file", bodyfile], work)
+    finally:
+        try:
+            os.unlink(bodyfile)
+        except OSError:
+            pass
+    if rc != 0:
+        return "", f"gh pr create failed: {out[-400:]} (the branch {branch} was pushed)"
+    m = re.findall(r"https?://\S+", out)
+    return "pull request  " + (m[-1] if m else out), ""
+
+
 def flow_text(plan, task, cwd, run, rounds):
     kind = plan["kind"]
     doing = {"draft": "Write what the task asks for, using the material in it.",
@@ -491,42 +684,65 @@ def flow_build(plan, task, cwd, run, rounds, in_place):
         return d
 
     reviewer, review_txt = plan["reviewer"], ""
-    for n in range(rounds if reviewer != "none" else 0):
+    tests = run_tests(work)
+    run.save("tests-0", "\n".join(tests_section(tests)))
+    for n in range(rounds):
         d = diff()
         if not d.strip():
             say("no changes were made, nothing to review")
             break
-        shown = d[:DIFF_MAX_CHARS] + ("\n… (diff truncated)" if len(d) > DIFF_MAX_CHARS else "")
-        rp = (f"{RULES}\n\nYou are the independent reviewer of another AI agent's ({lead}) change. You are started "
-              f"in the folder that holds the change, so read surrounding code as needed. Do not edit anything. "
-              f"Judge: does it do what the task asks, are there bugs, security problems, broken edge cases, "
-              f"missing tests? Ignore style.\nFirst line: `VERDICT: PASS` or `VERDICT: FIX` (FIX only for real "
-              f"defects). Then findings ranked HIGH/MED/LOW with file:line and a concrete fix.\n\n"
-              f"## Task\n{task}\n\n## Builder's report\n{report}\n\n## Diff\n```diff\n{shown}\n```\n")
-        rv, review_txt = run_with_fallback(reviewer, rp, work_cwd, False, "reviewing the diff", exclude=(lead,))
-        if not review_txt:
-            say("review skipped (no reviewer answered)")
-            break
-        run.save(f"0{2 * n + 2}-review-{rv}", review_txt)
-        v = verdict(review_txt)
-        say(f"  {rv} says {v}")
-        if v == "PASS":
+        problems = []
+        if reviewer != "none":
+            shown = d[:DIFF_MAX_CHARS] + ("\n… (diff truncated)" if len(d) > DIFF_MAX_CHARS else "")
+            test_note = ("\n\n## Test run after the build\n" + "\n".join(tests_section(tests)[1:])
+                         if tests["status"] != "none" else "")
+            rp = (f"{RULES}\n\nYou are the independent reviewer of another AI agent's ({lead}) change. You are started "
+                  f"in the folder that holds the change, so read surrounding code as needed. Do not edit anything. "
+                  f"Judge: does it do what the task asks, are there bugs, security problems, broken edge cases, "
+                  f"missing tests? Ignore style.\nFirst line: `VERDICT: PASS` or `VERDICT: FIX` (FIX only for real "
+                  f"defects). Then findings ranked HIGH/MED/LOW with file:line and a concrete fix.\n\n"
+                  f"## Task\n{task}\n\n## Builder's report\n{report}\n\n## Diff\n```diff\n{shown}\n```{test_note}\n")
+            rv, got = run_with_fallback(reviewer, rp, work_cwd, False, "reviewing the diff", exclude=(lead,))
+            if not got:
+                say("review skipped (no reviewer answered)")
+            else:
+                review_txt = got
+                run.save(f"0{2 * n + 2}-review-{rv}", review_txt)
+                v = verdict(review_txt)
+                say(f"  {rv} says {v}")
+                if v == "FIX":
+                    problems.append(f"## Reviewer ({rv}) found problems\n{review_txt}")
+        if tests["status"] == "FAIL":
+            say("  tests failed")
+            problems.append(f"## The tests fail ({tests['cmd']})\n{tests['tail'] or '(no output)'}")
+        if not problems:
             break
         fp = (f"{bp}\n## Your work so far is already in this folder. Your earlier report\n{report}\n\n"
-              f"## Reviewer ({rv}) found problems\n{review_txt}\n\nFix the real ones (say why for any you reject), "
-              f"re-run your checks, " + ("commit, " if branch else "") + "and give an updated report.")
+              + "\n\n".join(problems) +
+              f"\n\nFix the real problems (say why for any you reject), re-run your checks, "
+              + ("commit, " if branch else "") + "and give an updated report.")
         lead, fixed = run_with_fallback(lead, fp, work_cwd, True, "fixing review findings", exclude=("gemini",))
         if fixed:
             report = fixed
             run.save(f"0{2 * n + 3}-fix-{lead}", report)
+            tests = run_tests(work)
+            run.save(f"tests-{n + 1}", "\n".join(tests_section(tests)))
+    final_diff = diff()
+    diff_path = run.dir / "changes.diff"
+    if final_diff.strip():
+        _write(diff_path, final_diff + "\n")
 
+    verdict_line = f"{reviewer}: {verdict(review_txt)}" if review_txt else "not reviewed"
     out = [report, "", "— built by: " + lead + (f" · reviewed by: {reviewer} ({verdict(review_txt)})" if review_txt else "")]
     if review_txt and verdict(review_txt) == "FIX":
         out += ["", "## Last review (findings may still be open)", review_txt]
+    out += [""] + tests_section(tests)
     if base is not None:
         _, stat = git(work, "diff", "--stat", base)
         _, left = git(work, "status", "--porcelain")
         out += ["", "## Changes", stat or "(none)"]
+        if final_diff.strip():
+            out += [f"full diff  {diff_path}"]
         if left:
             out += ["", "Uncommitted in the worktree:", left]
     if branch:
@@ -534,6 +750,8 @@ def flow_build(plan, task, cwd, run, rounds, in_place):
                 f"look     git -C {work} diff {base[:10]}",
                 f"keep     git -C {root} merge {branch}",
                 f"discard  git -C {root} worktree remove --force {work} && git -C {root} branch -D {branch}"]
+    run.info = {"branch": branch, "work": work, "base": base, "root": root if branch else None, "tests": tests,
+                "report": report, "verdict_line": verdict_line}
     return "\n".join(out), ""
 
 
@@ -550,6 +768,7 @@ class Run:
         self.slug = re.sub(r"[^a-z0-9]+", "-", task.lower())[:32].strip("-") or "task"
         self.dir = HOME / "runs" / f"{time.strftime('%Y')}{self.stamp}-{self.slug}"
         self.dir.mkdir(parents=True, exist_ok=True)
+        self.info = {}
 
     def save(self, name, text):
         _write(self.dir / f"{name}.md", text + "\n")
@@ -592,6 +811,8 @@ def main():
     ap.add_argument("--no-review", action="store_true")
     ap.add_argument("--rounds", type=int, default=1)
     ap.add_argument("--in-place", action="store_true")
+    ap.add_argument("--pr", action="store_true")
+    ap.add_argument("--pr-anyway", action="store_true")
     ap.add_argument("-q", "--quiet", action="store_true")
     args = ap.parse_args()
     if args.help or not args.task:
@@ -633,16 +854,33 @@ def main():
         return 0
 
     if plan["kind"] == "build":
+        if args.pr_anyway:
+            args.pr = True
+        if args.pr:
+            why = pr_preflight(cwd, args)
+            if why:
+                print(f"team: {why}. Nothing was built.", file=sys.stderr)
+                return 2
         result, err = flow_build(plan, full_task, cwd, run, rounds, args.in_place)
     else:
         result, err = flow_text(plan, full_task, cwd, run, rounds)
     if err:
         print(f"team: {err}", file=sys.stderr)
         return 1
+    code = 0
+    if args.pr and plan["kind"] == "build":
+        msg, perr = open_pull_request(run.info, task, args)
+        if perr:
+            result += f"\n\n## Pull request\nnot opened: {perr}"
+            code = 1
+        else:
+            result += f"\n\n## Pull request\n{msg}"
+    elif args.pr:
+        say("--pr only applies to builds; ignored")
     run.save("final", result)
     say(f"done · log {run.dir}")
     print(result)
-    return 0
+    return code
 
 
 def _entry(_argv):

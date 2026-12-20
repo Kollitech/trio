@@ -16,7 +16,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from helpers import IsolatedCase, BIN, ROOT, FakeOllama, make_stub
+from helpers import IsolatedCase, BIN, ROOT, FakeOllama, make_stub, unfence
 
 import trio_common as tc
 import trio_status
@@ -503,21 +503,21 @@ class StubCmdInjectionTests(IsolatedCase):
                            input="data \u2713\r\nmore\n".encode("utf-8"), env=dict(os.environ), timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.check_clean("")
-        self.assertEqual(self.received("gemini"), "x & echo PWNED > %s\n\ndata \u2713\r\nmore\n" % self.marker)
+        self.assertEqual(unfence(self.received("gemini")), "x & echo PWNED > %s\n\ndata \u2713\r\nmore\n" % self.marker)
 
     def test_xask_question_travels_in_a_prompt_file(self):
         for q in self.hostile():
             r = self.run_script("xask", q, stdin="")
             self.assertEqual(r.returncode, 0, (q, r.stderr))
             self.check_clean(q)
-            self.assertEqual(self.received("grok"), q + "\n\n", q)
+            self.assertEqual(self.received("grok"), q, q)     # no piped data, so no block
 
     def test_cask_question_travels_on_stdin(self):
         for q in self.hostile():
             r = self.run_script("cask", q, stdin="")
             self.assertEqual(r.returncode, 0, (q, r.stderr))
             self.check_clean(q)
-            self.assertEqual(self.received("codex"), q + "\n\n", q)
+            self.assertEqual(self.received("codex"), q + "\n", q)
 
     def test_team_task_travels_on_stdin_for_every_lead(self):
         for lead in ("gemini", "grok", "codex", "claude"):

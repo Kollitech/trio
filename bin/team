@@ -809,7 +809,7 @@ def flow_text(plan, task, cwd, run, rounds):
               f"Check it against the task and, where you can, against the files in the working folder. Look for "
               f"factual errors, missed cases and unsupported claims. Do not rewrite it.\n"
               f"First line of your reply: `VERDICT: PASS` or `VERDICT: FIX`. Then the specific problems "
-              f"(none needed for PASS beyond one line).\n\n## Task\n{task}\n\n## Answer from {lead}\n{answer}\n")
+              f"(none needed for PASS beyond one line).\n\n## Task\n{task}\n\n## Answer from {lead}\n{trio_common.fence(answer, 'the answer under check')}\n")
         rv, review_txt = run_with_fallback(reviewer, rp, cwd, False, "checking", exclude=(lead,))
         if not review_txt:
             say("review skipped (no reviewer answered)")
@@ -819,7 +819,7 @@ def flow_text(plan, task, cwd, run, rounds):
         say(f"  {rv} says {v}")
         if v == "PASS":
             break
-        fp = (f"{lead_prompt}\n## Your earlier answer\n{answer}\n\n## Checker ({rv}) found problems\n{review_txt}\n\n"
+        fp = (f"{lead_prompt}\n## Your earlier answer\n{answer}\n\n## Checker ({rv}) found problems\n{trio_common.fence(review_txt, 'the checker findings')}\n\n"
               f"Give the corrected, complete final answer. Where the checker is wrong, keep your answer and say why.")
         lead, fixed = run_with_fallback(lead, fp, cwd, False, "revising")
         if fixed:
@@ -890,14 +890,15 @@ def flow_build(plan, task, cwd, run, rounds, in_place):
         problems = []
         if reviewer != "none":
             shown = d[:DIFF_MAX_CHARS] + ("\n… (diff truncated)" if len(d) > DIFF_MAX_CHARS else "")
-            test_note = ("\n\n## Test run after the build\n" + "\n".join(tests_section(tests)[1:])
+            test_note = ("\n\n## Test run after the build\n" +
+                         trio_common.fence("\n".join(tests_section(tests)[1:]), "the test output")
                          if tests["status"] != "none" else "")
             rp = (f"{RULES}\n\nYou are the independent reviewer of another AI agent's ({lead}) change. You are started "
                   f"in the folder that holds the change, so read surrounding code as needed. Do not edit anything. "
                   f"Judge: does it do what the task asks, are there bugs, security problems, broken edge cases, "
                   f"missing tests? Ignore style.\nFirst line: `VERDICT: PASS` or `VERDICT: FIX` (FIX only for real "
                   f"defects). Then findings ranked HIGH/MED/LOW with file:line and a concrete fix.\n\n"
-                  f"## Task\n{task}\n\n## Builder's report\n{report}\n\n## Diff\n```diff\n{shown}\n```{test_note}\n")
+                  f"## Task\n{task}\n\n## Builder's report\n{report}\n\n## Diff\n{trio_common.fence(shown, 'the diff')}{test_note}\n")
             rv, got = run_with_fallback(reviewer, rp, work_cwd, False, "reviewing the diff", exclude=(lead,))
             if not got:
                 say("review skipped (no reviewer answered)")
@@ -907,10 +908,10 @@ def flow_build(plan, task, cwd, run, rounds, in_place):
                 v = verdict(review_txt)
                 say(f"  {rv} says {v}")
                 if v == "FIX":
-                    problems.append(f"## Reviewer ({rv}) found problems\n{review_txt}")
+                    problems.append(f"## Reviewer ({rv}) found problems\n" + trio_common.fence(review_txt, "the reviewer's findings"))
         if tests["status"] == "FAIL":
             say("  tests failed")
-            problems.append(f"## The tests fail ({tests['cmd']})\n{tests['tail'] or '(no output)'}")
+            problems.append(f"## The tests fail ({tests['cmd']})\n" + trio_common.fence(tests['tail'] or '(no output)', 'the test output'))
         if not problems:
             break
         fp = (f"{bp}\n## Your work so far is already in this folder. Your earlier report\n{report}\n\n"
@@ -1030,7 +1031,7 @@ def main():
         return 2
     task = " ".join(args.task).strip()
     piped = read_piped()
-    full_task = task + (f"\n\n## Attached input\n{piped}" if piped.strip() else "")
+    full_task = task + ("\n\n## Attached input\n" + trio_common.fence(piped) if piped.strip() else "")
     rounds = max(0, min(3, args.rounds))
 
     for opt, who in (("--lead", args.lead), ("--reviewer", args.reviewer)):

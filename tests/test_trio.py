@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 import unittest
-from helpers import IsolatedCase, BIN, FakeOllama
+from helpers import IsolatedCase, BIN, FakeOllama, unfence
 
 WIN = os.name == "nt"
 needs_tmux = unittest.skipIf(WIN, "needs tmux (and a POSIX shell stub), which native Windows does not have; the Windows session is tested in test_wt.py")
@@ -329,7 +329,7 @@ class AskScriptTests(TrioCase):
         line = (self.tmp / "stub.log").read_text().strip().splitlines()[-1]
         self.assertIn("--permission-mode plan --output-format plain --prompt-file", line)
         self.assertNotIn("review this", line)
-        self.assertEqual(pl.read_text().strip(), "=== grok\nreview this\n\ndiff body")
+        self.assertEqual(unfence(pl.read_text()).strip(), "=== grok\nreview this\n\ndiff body")
 
     def test_gask_passes_the_question_to_gemini_in_plan_mode(self):
         r = self.run_script("gask", "where", "is it", env={"GASK_MODEL": "m1"}, stdin="")
@@ -430,10 +430,10 @@ class SlowPipeTests(TrioCase):
         self.assertEqual(r.stderr, "")
         line = (self.tmp / "stub.log").read_text().strip().splitlines()[-1]
         if WIN:     # gemini is a .cmd shim: question and data both travel on stdin, argv holds one fixed sentence
-            self.assertEqual(prompt, "=== gemini\nq\n\nSLOW-DATA\n\n")
+            self.assertEqual(unfence(prompt), "=== gemini\nq\n\nSLOW-DATA\n\n")
             self.assertEqual(line, "gemini --approval-mode plan --skip-trust -o text -p Carry out the instructions given above on stdin.")
         else:
-            self.assertEqual(prompt, "=== gemini\nSLOW-DATA\n\n")
+            self.assertEqual(unfence(prompt), "=== gemini\nSLOW-DATA\n\n")
             self.assertEqual(line, "gemini --approval-mode plan --skip-trust -o text -p q")   # the question is still on argv, the data is not
 
     def test_gask_says_it_is_waiting_after_5_seconds(self):
@@ -459,7 +459,7 @@ class SlowPipeTests(TrioCase):
         self.assertGreater(len(data), 1000000)
         r, prompt, _ = self.slow("gask", 0, data)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(prompt, ("=== gemini\nq\n\n" if WIN else "=== gemini\n") + data + "\n")
+        self.assertEqual(unfence(prompt), ("=== gemini\nq\n\n" if WIN else "=== gemini\n") + data + "\n")
 
     def test_gask_without_input_does_not_leave_gemini_waiting(self):
         t0 = time.time()

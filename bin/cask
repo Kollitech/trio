@@ -33,7 +33,8 @@ def main(argv):
                 sys.stdin.reconfigure(errors="surrogateescape")
             except (AttributeError, ValueError):
                 pass
-            data = (prompt + "\n\n" + tc.read_stdin_all("cask")).encode("utf-8", "surrogateescape")
+            piped = tc.read_stdin_all("cask")
+            data = (prompt + ("\n\n" + tc.fence(piped) if piped.strip() else "") + "\n").encode("utf-8", "surrogateescape")
         # inside a trio session, show this call in the Codex pane (see trio-live)
         live = tc.live_start("codex", prompt)
         if live:

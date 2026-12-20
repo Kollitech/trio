@@ -199,7 +199,7 @@ def task_prompt(root, files, n, stats=None):
             f"self-contained tasks (a short question about the code's conventions, a tiny bug to spot, or a "
             f"small function to write in this repo's style). Each task must include every snippet the model "
             f"needs inside its own text, because the model cannot read files. Do not include secrets.\n"
-            f"Reply with ONLY a JSON array of {n} strings.\n\n## Files\n{listing}\n\n## Excerpts\n{excerpts}\n")
+            f"Reply with ONLY a JSON array of {n} strings.\n\n## Files\n{listing}\n\n## Excerpts\n{tc.fence(excerpts, 'excerpts from the repository')}\n")
 
 
 # ---------- grading -------------------------------------------------------------------------------
@@ -209,7 +209,7 @@ def grade_prompt(task, attempt, lessons_text):
             "and fit for the task.\nReply in EXACTLY this format:\nSCORE: <n>/10\nCORRECTIONS: <what was wrong "
             "or missing, brief>\nLESSONS:\n- <up to 3 short, general rules the model should follow next time, "
             "not specific to this one task>\n\n"
-            f"## Task\n{task}\n\n## Model's answer\n{attempt}\n"
+            f"## Task\n{task}\n\n## Model's answer\n{tc.fence(attempt, 'the model answer')}\n"
             + (f"\n## Lessons the model already had\n{lessons_text}\n" if lessons_text else ""))
 
 

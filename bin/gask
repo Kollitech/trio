@@ -36,6 +36,8 @@ def main(argv):
     except (AttributeError, ValueError):
         pass
     piped = tc.read_stdin_all("gask")
+    if piped.strip():
+        piped = tc.fence(piped)
     if tc.is_batch(exe):
         # gemini is a .cmd shim: cmd.exe would parse the question, so it travels on stdin with the piped data
         args += ["-p", tc.STDIN_PROMPT]

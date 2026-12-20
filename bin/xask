@@ -50,7 +50,7 @@ def main(argv):
         fd, tmp = tempfile.mkstemp(prefix="xask.", dir=os.environ.get("TMPDIR") or tempfile.gettempdir())
         try:
             with os.fdopen(fd, "wb") as f:
-                f.write((prompt + "\n\n" + piped).encode("utf-8", "surrogateescape"))
+                f.write((prompt + ("\n\n" + tc.fence(piped) if piped.strip() else "")).encode("utf-8", "surrogateescape"))
             return run(args + ["--prompt-file", tmp])
         finally:
             try:

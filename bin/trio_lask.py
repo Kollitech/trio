@@ -71,7 +71,7 @@ def main(argv=None):
     if not question and not piped.strip():
         print(__doc__)
         return 0
-    prompt = question + (f"\n\n{piped}" if piped.strip() else "")
+    prompt = question + ("\n\n" + tc.fence(piped) if piped.strip() else "")
     text, err = tc.local_chat(system + [{"role": "user", "content": prompt}], live_title=question or "piped input")
     if err:
         print(f"lask: {err}", file=sys.stderr)

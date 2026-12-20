@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Security
+- Untrusted text now reaches the models inside a marked block with a random tag and a note that it is data, not
+  instructions: piped input (`team`, `lask`, `gask`, `xask`, `cask`), diffs, test output, reviewer findings and
+  answers under check in `team`, and repository excerpts and graded answers in `trio-train`. The text cannot close
+  the block early because it cannot know the tag.
+- The project folder hash (SHA-1, only a short folder name) is marked `usedforsecurity=False`. Folder names are
+  unchanged, so saved lessons still match.
+
 ## 0.2.0 — 19 December 2026
 
 First tagged release.

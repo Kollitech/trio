@@ -94,7 +94,7 @@ class TeamFenceTests(IsolatedCase):
         r = self.run_script("team", "-C", str(repo), "--kind", "build", "--lead", "grok", "--no-review",
                             "--rounds", "1", "-q", "--", "add a file", stdin="",
                             env={"STUB_PROMPT_LOG": str(pl), "STUB_GROK": "edit",
-                                 "TRIO_TEST_CMD": '"%s" -c "print(\'PLANTED-TEST-LINE\'); raise SystemExit(1)"' % sys.executable})
+                                 "TRIO_TEST_CMD": "echo PLANTED-TEST-LINE && exit 1"}   # same meaning in sh and cmd.exe)
         grok = [b for b in pl.read_text().split("=== ") if b.startswith("grok\n")]
         self.assertGreaterEqual(len(grok), 2, r.stderr)
         fix = grok[1]

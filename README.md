@@ -48,7 +48,7 @@ trio setup
 trio
 ```
 
-`trio setup` checks what you have, asks at most four short questions (Enter accepts each default)
+`trio setup` checks what you have, offers to install missing AI CLIs, asks at most four short questions (Enter accepts each default)
 and writes the settings file. Setup is optional: `trio` works with nothing configured.
 
 ### Sessions and projects
@@ -89,7 +89,10 @@ Needs macOS, Linux or Windows (native with Windows Terminal, or WSL2; see [Windo
 least one of the `claude`, `grok`, `gemini` and `codex` CLIs. [Ollama](https://ollama.com) is optional and adds
 a free local model. Missing CLIs are skipped.
 
-Codex installs with `brew install --cask codex` or `npm i -g @openai/codex`; `trio setup` prints the install hint for anything missing.
+Missing one? `trio setup` shows the command for each missing CLI and offers to run it; `trio setup --install` installs all
+of them without asking. It uses each vendor's own package or installer, never `sudo`, and you sign in to each one yourself.
+Gemini CLI now needs an API key or a company licence: Google moved its free, AI Pro and AI Ultra plans to another tool,
+Antigravity CLI, which trio does not run as Gemini.
 
 Install from a checkout instead: `git clone https://github.com/Kolltiech/trio && cd trio && ./install.sh`.
 Scripts go to `~/.local/bin` (set `TRIO_BIN_DIR` to change it); the installer says so if that folder is

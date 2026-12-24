@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+- `trio setup` offers to install missing AI CLIs (Claude Code, Grok, Gemini CLI, Codex) with the vendor's own command for
+  your system, and says how to sign in. `trio setup --install` does it without asking. `--yes` still installs nothing.
+- `trio doctor` and `trio agents` show the exact install command that fits your system, now including Grok's.
+
 ### Security
 - Untrusted text now reaches the models inside a marked block with a random tag and a note that it is data, not
   instructions: piped input (`team`, `lask`, `gask`, `xask`, `cask`), diffs, test output, reviewer findings and

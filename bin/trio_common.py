@@ -1530,10 +1530,6 @@ def read_piped(notice=None):
 # ---------- detection (setup / doctor) ------------------------------------------------------------
 
 INSTALL_HINTS = {
-    "claude": "npm install -g @anthropic-ai/claude-code",
-    "gemini": "npm install -g @google/gemini-cli",
-    "codex": "brew install --cask codex  (or: npm i -g @openai/codex), then log in",
-    "grok": "install xAI's Grok Build CLI (see x.ai), then log in",
     "ollama": "install from https://ollama.com, then `ollama pull <model>`",
     "tmux": "brew install tmux  (or: apt install tmux)",
     "wt": "install Windows Terminal from the Microsoft Store (or run trio inside WSL2 with tmux)",
@@ -1542,12 +1538,90 @@ INSTALL_HINTS = {
 
 
 def install_hint(name):
-    """How to install a tool; on Windows npm comes first (there is no brew)."""
-    if is_windows() and name == "codex":
-        return "npm i -g @openai/codex, then log in"
-    if is_windows() and name == "claude":
-        return "npm install -g @anthropic-ai/claude-code"
+    """How to install a tool: for the AI CLIs, the command that fits this machine (and that `trio setup` can run)."""
+    if name in CLOUD_CLIS:
+        return install_plan(name)["show"]
     return INSTALL_HINTS[name]
+
+
+# The vendors' own installers (their documentation, read 23 Dec 2026). A package manager is preferred: it checks what it
+# downloads and can remove it again. A script is used only where there is none.
+_SCRIPTS = {
+    "claude": ("https://claude.ai/install.sh", "bash", "https://claude.ai/install.ps1"),
+    "codex": ("https://chatgpt.com/codex/install.sh", "sh", "https://chatgpt.com/codex/install.ps1"),
+    "grok": ("https://x.ai/cli/unified/install.sh", "bash", "https://x.ai/cli/unified/install.ps1"),
+}
+_BREW = {"claude": ["--cask", "claude-code"], "codex": ["--cask", "codex"], "gemini": ["gemini-cli"]}
+_NPM = {"claude": "@anthropic-ai/claude-code", "codex": "@openai/codex", "gemini": "@google/gemini-cli"}
+LOGIN_NOTES = {
+    "claude": "run `claude` once and sign in (needs a paid Claude plan or an API account)",
+    "codex": "run `codex` once and choose Sign in with ChatGPT (or use an API key)",
+    "grok": "run `grok` once and sign in (over SSH: grok login --device-auth)",
+    "gemini": "set GEMINI_API_KEY, or sign in with a company Code Assist licence. Google's free, AI Pro and AI Ultra "
+              "plans no longer work in Gemini CLI",
+}
+
+
+def install_plan(name):
+    """-> {"argv": [...]} or {"url", "shell"}, plus "show": the same thing as a line a person can run."""
+    if sys.platform == "darwin" and name in _BREW and which("brew"):
+        argv = ["brew", "install"] + _BREW[name]
+    elif is_windows() and name == "claude" and which("winget"):
+        argv = ["winget", "install", "--exact", "--id", "Anthropic.ClaudeCode"]
+    elif name in _NPM and (which("npm") or name not in _SCRIPTS):
+        argv = ["npm", "install", "-g", _NPM[name]]
+    else:
+        sh_url, shell, ps_url = _SCRIPTS[name]
+        if is_windows():
+            return {"url": ps_url, "shell": "powershell", "show": "irm %s | iex   (in PowerShell)" % ps_url}
+        return {"url": sh_url, "shell": shell, "show": "curl -fsSL %s | %s" % (sh_url, shell)}
+    return {"argv": argv, "show": " ".join(argv)}
+
+
+def _fetch_script(url, dest):
+    """Downloads the whole installer before any of it runs (a cut-off `curl | sh` runs half a script). https only."""
+    req = urllib.request.Request(url, headers={"User-Agent": "trio-setup"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        if not r.geturl().startswith("https://"):
+            raise UserError("the installer was sent from an address that is not https; not running it")
+        data = r.read(5 * 1024 * 1024 + 1)
+    if not data or len(data) > 5 * 1024 * 1024 or data.lstrip()[:1] == b"<":
+        raise UserError("that address did not return an installer script; not running it")
+    with open(dest, "wb") as fh:
+        fh.write(data)
+
+
+def install_cli(name):
+    """Runs the install for one AI CLI in this terminal (never with sudo). -> "" when it worked, else what went wrong."""
+    plan = install_plan(name)
+    tmp = None
+    try:
+        if "argv" in plan:
+            if not which(plan["argv"][0]):
+                return "%s is needed first (it comes with Node.js: https://nodejs.org)" % plan["argv"][0]
+            argv = launch_argv(plan["argv"])
+        else:
+            tmp = tempfile.mkdtemp(prefix="trio-install-")
+            path = os.path.join(tmp, "install.ps1" if plan["shell"] == "powershell" else "install.sh")
+            _fetch_script(plan["url"], path)
+            argv = (["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path]
+                    if plan["shell"] == "powershell" else [plan["shell"], path])
+        code = subprocess.call(argv)
+        return "" if code == 0 else "the installer stopped with code %d" % code
+    except (OSError, ValueError, UserError) as e:       # URLError is an OSError
+        return str(e) or e.__class__.__name__
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def new_tool_dirs():
+    """Where the installers put programs that a terminal opened earlier may not have on PATH yet."""
+    h = home_dir()
+    dirs = [os.path.join(str(h), ".local", "bin"), os.path.join(str(h), ".grok", "bin"), "/opt/homebrew/bin", "/usr/local/bin"]
+    if is_windows() and os.environ.get("APPDATA"):
+        dirs.append(os.path.join(os.environ["APPDATA"], "npm"))
+    return [d for d in dirs if os.path.isdir(d)]
 
 
 def detect():

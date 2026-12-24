@@ -1,7 +1,9 @@
-"""trio setup [--yes]     detect your CLIs and local models, ask up to 4 short questions, write the config
+"""trio setup [--yes]     detect your CLIs and local models, offer to install missing AI CLIs, ask up to 4 short
+                       questions, write the config
+trio setup --install   install every missing AI CLI (claude, grok, gemini, codex) without asking, then set up
 trio doctor            the same detection, read-only (also: trio setup --check)
 
-  --yes     take every default, ask nothing (does not turn on background training)
+  --yes     take every default, ask nothing (does not install anything or turn on background training)
   --train   agree to background training (sends short excerpts of tracked files to your cloud CLIs)
   --no-status  do not touch the agents' status-row settings
   --check   change nothing; exit 0 if at least one cloud CLI (claude, grok, gemini, codex) and tmux are usable (on native Windows: Windows Terminal, `wt`)
@@ -84,6 +86,43 @@ def render(values, extra):
     return "\n".join(lines) + "\n"
 
 
+def offer_installs(d, interactive, everything):
+    """Installs missing AI CLIs with each vendor's own command. Only on a yes, or with --install. Returns fresh detection."""
+    missing = [c for c in tc.CLOUD_CLIS if not d["tools"][c]]
+    if not missing:
+        return d
+    if everything:
+        chosen = missing
+    elif interactive:
+        print("\nNot installed yet: " + ", ".join(missing) + ". trio works with any one of the four; two let one check the other.")
+        ans = ask("Install them now with the commands above? (y = all, n = none, or names like: %s)" % missing[0], "y", True)
+        words = ans.lower().replace(",", " ").split()
+        chosen = missing if words and words[0] in ("y", "yes", "all") else [c for c in missing if c in words]
+    else:
+        print("\nTo install the missing ones: trio setup --install   (or run the commands above yourself)")
+        return d
+    done = []
+    old_path = os.environ.get("PATH", "")
+    for c in chosen:
+        print("\ninstalling %s:  %s" % (c, tc.install_plan(c)["show"]), flush=True)
+        problem = tc.install_cli(c)
+        # programs land in folders this terminal may not know yet; look there for the rest of this setup
+        os.environ["PATH"] = os.pathsep.join([old_path] + [p for p in tc.new_tool_dirs() if p not in old_path.split(os.pathsep)])
+        if problem:
+            print("  %s was not installed: %s" % (c, problem))
+        elif not tc.which(c):
+            print("  the installer finished, but `%s` was not found; open a new terminal and run: trio doctor" % c)
+        else:
+            done.append(c)
+    if done:
+        print("\nInstalled: " + ", ".join(done) + ". One step left for each, signing in:")
+        for c in done:
+            print("  %-7s %s" % (c, tc.LOGIN_NOTES[c]))
+        if any(not tc.which(c, path=old_path) for c in done):
+            print("  Open a new terminal first, so it can find them.")
+    return tc.detect()
+
+
 def git_user_name():
     try:
         r = subprocess.run(tc.git_cmd() + ["config", "user.name"], capture_output=True, text=True, timeout=5,
@@ -115,6 +154,8 @@ def main(argv=None):
         return 0 if good else 1
 
     interactive = not yes and sys.stdin is not None and tc.isatty(0)
+    d = offer_installs(d, interactive, "--install" in argv)
+    ok_cloud = [c for c in tc.CLOUD_CLIS if d["tools"][c]]
     new = dict(existing)
     new_default = lambda k, v: new.setdefault(k, v)   # keep what the user has, else fill the default
 

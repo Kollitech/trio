@@ -112,7 +112,7 @@ def availability():
     out = {}
     out["ask_agent"] = None if askable_agents() else "no agent added with `trio add --ask` is installed"
     for t, cli in CLI_FOR.items():
-        out[t] = None if tc.which(cli) else f"{cli} is not installed"
+        out[t] = None if tc.which_agent(cli) else f"{cli} is not installed"
     out["ask_local"] = None if tc.local_models(timeout=1) is not None else f"no local model answering at {tc.local_url()}"
     te = team_exe()
     out["team_plan"] = out["team_run"] = None if te else "the `team` command is not installed"

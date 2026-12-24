@@ -177,10 +177,14 @@ def custom_headless_ready(agent):
     return bool(words) and _which(words[0]) is not None
 
 
+def _which_agent(agent):
+    return trio_common.which_agent(agent) if trio_common is not None else shutil.which(agent)
+
+
 def available(agent):
     if agent in custom_agents():
         return custom_headless_ready(agent)
-    return local_up() if agent == "local" else _which(agent) is not None
+    return local_up() if agent == "local" else _which_agent(agent) is not None
 
 
 def _run(cmd, cwd, stdin, timeout, label):
@@ -249,6 +253,10 @@ def _run_agent_inner(agent, prompt, cwd, edit=False, label=""):
     if agent in custom_agents():
         with Ticker(label):
             return trio_common.custom_oneshot(agent, prompt, cwd, timeout)
+    if agent == "gemini" and trio_common is not None and trio_common.gemini_program() == "agy":
+        cmd, text = trio_common.agy_call(prompt, cwd, edit)
+        out, err = _run(cmd, cwd, text, timeout, label)
+        return out, err or ("" if out else trio_common.AGY_NO_ANSWER)
     if agent == "gemini":
         mode = "auto_edit" if edit else "plan"
         cmd = ["gemini", "--approval-mode", mode, "--skip-trust", "-o", "text", "-p",

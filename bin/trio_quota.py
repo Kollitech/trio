@@ -638,7 +638,7 @@ def default_installed(agent):
             return tc.local_models(timeout=1) is not None
         except Exception:
             return False
-    return tc.which(agent) is not None
+    return tc.which_agent(agent) is not None
 
 
 def main(argv):

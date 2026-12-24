@@ -51,6 +51,7 @@ CONFIG_KEYS = (
     ("TRIO_STDIN_WAIT", "seconds gask/xask/cask wait for the first byte of piped input before going on without it (unset = wait for the end)"),
     ("TRIO_NAME_AGENTS", "0 = do not start Claude Code with the project name (claude -n <folder>)"),
     ("TRIO_MCP_TIMEOUT", "seconds a trio-mcp tool call may run before it is stopped"),
+    ("TRIO_GEMINI_CLI", "gemini or agy: which Google program is the Gemini agent (default: gemini when installed, else agy, Antigravity CLI)"),
     ("TRIO_QUOTA", "off = team ignores how much of each subscription is left (default: it checks and skips an agent that is nearly out)"),
     ("TRIO_QUOTA_MAX", "percent of a limit at which team stops choosing an agent as lead (default 90)"),
     ("TRIO_QUOTA_COOLDOWN", "hours to avoid an agent after a usage-limit error that names no reset time (default 1)"),
@@ -1441,14 +1442,19 @@ def _oneshot_inner(agent, prompt, cwd, timeout):
         return custom_oneshot(agent, prompt, cwd, timeout)
     if agent not in CLOUD_CLIS:
         return "", f"unknown agent {agent}"
-    if which(agent) is None:
+    if which_agent(agent) is None:
         return "", f"{agent} is not installed"
     cwd = str(cwd) if cwd else None
     tmp = None
     try:
         if agent == "gemini":
-            cmd = ["gemini", "--approval-mode", "plan", "--skip-trust", "-o", "text", "-p", STDIN_PROMPT]
+            if gemini_program() == "agy":
+                cmd, prompt = agy_call(prompt, cwd)
+            else:
+                cmd = ["gemini", "--approval-mode", "plan", "--skip-trust", "-o", "text", "-p", STDIN_PROMPT]
             out, err, rc = run_command(cmd, prompt, cwd, timeout)
+            if rc == 0 and not out.strip() and cmd[0] == "agy":
+                return "", AGY_NO_ANSWER
         elif agent == "grok":
             fd, tmp = tempfile.mkstemp(prefix="trio_", suffix=".txt")
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
@@ -1527,6 +1533,73 @@ def read_piped(notice=None):
     return ""
 
 
+# ---------- Gemini: which program ------------------------------------------------------------------
+# Google moved its free, AI Pro and AI Ultra plans from Gemini CLI (`gemini`) to Antigravity CLI (`agy`) in June 2026.
+# trio's "gemini" agent is whichever of the two is here.
+
+def gemini_program():
+    """"gemini" or "agy". TRIO_GEMINI_CLI picks one; otherwise Gemini CLI when it is installed, else Antigravity."""
+    pick = (env("TRIO_GEMINI_CLI") or "").strip().lower()
+    if pick in ("gemini", "agy"):
+        return pick
+    return "agy" if which("gemini") is None and which("agy") is not None else "gemini"
+
+
+def agent_program(agent):
+    """The program behind an agent's name."""
+    return gemini_program() if agent == "gemini" else agent
+
+
+def which_agent(agent, path=None):
+    return which(agent_program(agent)) if path is None else which(agent_program(agent), path=path)
+
+
+AGY_NO_ANSWER = "Antigravity gave no answer (usually: it asked for something trio does not allow, such as running a command)"
+
+
+def _file_list(folder, cap=300, cap_bytes=12000):
+    try:
+        r = subprocess.run(git_cmd() + ["-C", folder, "ls-files", "-z"], capture_output=True, timeout=10, stdin=subprocess.DEVNULL)
+        names = [n for n in r.stdout.decode("utf-8", "replace").split("\0") if n] if r.returncode == 0 else []
+    except (OSError, subprocess.SubprocessError):
+        names = []
+    if not names:
+        try:
+            names = sorted(n for n in os.listdir(folder) if not n.startswith("."))
+        except OSError:
+            names = []
+    text = "\n".join(repr(n)[1:-1] for n in names[:cap])[:cap_bytes]
+    return text + ("\n... and %d more" % (len(names) - cap) if len(names) > cap else "")
+
+
+def agy_call(prompt, cwd=None, edit=False, model=None):
+    """-> (argv, stdin text) for one unattended Antigravity run.
+    Its own default there may edit files and run commands, so every run carries its limits: it can read this folder
+    (with `edit`, also write in it); commands, other tools and the browser are refused. In its rules a deny beats an allow,
+    so the person's own settings cannot switch those back on; reads they have allowed elsewhere still work, except in the
+    usual places for keys. It lists folders with a shell command, which is
+    refused too, so the file names are given to it. The prompt goes on stdin: with -p it would ignore piped data."""
+    folder = os.path.realpath(str(cwd) if cwd else os.getcwd())
+    allow, deny = ["read_file(%s)" % folder], ["command(*)", "mcp(*)", "execute_url(*)", "download_url(*)"]
+    home = os.path.realpath(str(home_dir()))
+    for d in (".ssh", ".aws", ".gnupg", os.path.join(".config", "gh"), os.path.join(".gemini", "antigravity-cli")):
+        p = os.path.join(home, d)
+        if folder != p and not folder.startswith(p + os.sep):
+            deny.append("read_file(%s)" % p)
+    if edit:
+        allow.append("write_file(%s)" % folder)
+    else:
+        deny.append("write_file(*)")
+    argv = ["agy", "--disable-slash-commands"] + (["--mode", "accept-edits"] if edit else [])
+    argv += ["--settings", json.dumps({"permissions": {"allow": allow, "deny": deny}})]
+    if model:
+        argv += ["--model", model]
+    names = _file_list(folder)
+    note = ("Working folder: %s\nYou can read its files with your file tool. You cannot run commands, so do not try; the file "
+            "names are listed here. Name files by their plain path from this folder, never as links.\n" % folder) + (fence(names, "list of file names") + "\n\n" if names else "\n")
+    return argv, note + prompt
+
+
 # ---------- detection (setup / doctor) ------------------------------------------------------------
 
 INSTALL_HINTS = {
@@ -1550,15 +1623,16 @@ _SCRIPTS = {
     "claude": ("https://claude.ai/install.sh", "bash", "https://claude.ai/install.ps1"),
     "codex": ("https://chatgpt.com/codex/install.sh", "sh", "https://chatgpt.com/codex/install.ps1"),
     "grok": ("https://x.ai/cli/unified/install.sh", "bash", "https://x.ai/cli/unified/install.ps1"),
+    # Google's Antigravity CLI (`agy`): the one that works with every kind of Google account
+    "gemini": ("https://antigravity.google/cli/install.sh", "bash", "https://antigravity.google/cli/install.ps1"),
 }
-_BREW = {"claude": ["--cask", "claude-code"], "codex": ["--cask", "codex"], "gemini": ["gemini-cli"]}
-_NPM = {"claude": "@anthropic-ai/claude-code", "codex": "@openai/codex", "gemini": "@google/gemini-cli"}
+_BREW = {"claude": ["--cask", "claude-code"], "codex": ["--cask", "codex"], "gemini": ["--cask", "antigravity-cli"]}
+_NPM = {"claude": "@anthropic-ai/claude-code", "codex": "@openai/codex"}
 LOGIN_NOTES = {
     "claude": "run `claude` once and sign in (needs a paid Claude plan or an API account)",
     "codex": "run `codex` once and choose Sign in with ChatGPT (or use an API key)",
     "grok": "run `grok` once and sign in (over SSH: grok login --device-auth)",
-    "gemini": "set GEMINI_API_KEY, or sign in with a company Code Assist licence. Google's free, AI Pro and AI Ultra "
-              "plans no longer work in Gemini CLI",
+    "gemini": "run `agy` once and sign in with Google (free, AI Pro and AI Ultra plans all work)",
 }
 
 
@@ -1568,7 +1642,7 @@ def install_plan(name):
         argv = ["brew", "install"] + _BREW[name]
     elif is_windows() and name == "claude" and which("winget"):
         argv = ["winget", "install", "--exact", "--id", "Anthropic.ClaudeCode"]
-    elif name in _NPM and (which("npm") or name not in _SCRIPTS):
+    elif name in _NPM and which("npm"):
         argv = ["npm", "install", "-g", _NPM[name]]
     else:
         sh_url, shell, ps_url = _SCRIPTS[name]
@@ -1621,9 +1695,11 @@ def new_tool_dirs():
     dirs = [os.path.join(str(h), ".local", "bin"), os.path.join(str(h), ".grok", "bin"), "/opt/homebrew/bin", "/usr/local/bin"]
     if is_windows() and os.environ.get("APPDATA"):
         dirs.append(os.path.join(os.environ["APPDATA"], "npm"))
+    if is_windows() and os.environ.get("LOCALAPPDATA"):
+        dirs.append(os.path.join(os.environ["LOCALAPPDATA"], "agy", "bin"))
     return [d for d in dirs if os.path.isdir(d)]
 
 
 def detect():
-    tools = {n: which(n) for n in ("claude", "grok", "gemini", "codex", "ollama", "tmux", "wt", "git")}
+    tools = {n: which_agent(n) for n in ("claude", "grok", "gemini", "codex", "ollama", "tmux", "wt", "git")}
     return {"tools": tools, "models": local_models()}

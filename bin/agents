@@ -463,7 +463,12 @@ def agent_cmd(role, own_worktree, project=None):
         if tc.which("grok"):
             c = "grok -w" if own_worktree else "grok"
     elif role == "gemini":
-        if tc.which("gemini"):
+        if tc.gemini_program() == "agy":
+            # no worktree option of its own; yolo is not passed on (it would switch off every one of its questions)
+            c = "agy" if tc.which("agy") else ""
+            if c and os.environ.get("TRIO_GEMINI_APPROVAL", "") in ("auto_edit", "yolo"):
+                c += " --mode accept-edits"
+        elif tc.which("gemini"):
             c = "gemini -w" if own_worktree else "gemini"
             # TRIO_GEMINI_APPROVAL: how much Gemini does without asking. Anything else (or unset) keeps its prompts.
             mode = os.environ.get("TRIO_GEMINI_APPROVAL", "")
@@ -963,7 +968,7 @@ def agents_cmd(args):
     """trio agents: the built-in agents and the ones added with `trio add`, installed or missing."""
     out("built in")
     for n in ("claude", "grok", "gemini", "codex"):
-        exe = tc.which(n)
+        exe = tc.which_agent(n)
         out("  %-10s %-10s %s" % (n, "installed" if exe else "missing", tilde(exe) if exe else tc.install_hint(n)))
     out("  %-10s %-10s %s" % ("local", "ready" if lask_available() else "no model", "free, on this machine"))
     mine = tc.all_custom_agents()
@@ -1301,12 +1306,15 @@ def windows_pane_words(role, own_worktree, project=None):
             if trio_wt.SAFE_PROJECT.match(name):
                 words += ["-n", name]
         return words
-    exe = pane_exe(role)
+    exe = pane_exe(tc.agent_program(role))
     if not exe:
         return []
     words = [exe]
     if role == "grok" and own_worktree:
         words.append("-w")
+    elif role == "gemini" and tc.gemini_program() == "agy":
+        if os.environ.get("TRIO_GEMINI_APPROVAL", "") in ("auto_edit", "yolo"):
+            words += ["--mode", "accept-edits"]
     elif role == "gemini":
         if own_worktree:
             words.append("-w")

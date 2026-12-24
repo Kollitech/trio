@@ -3,7 +3,8 @@
 #   Use for bulky reads where only the conclusion matters and you do not want it in your main agent's context:
 #     gask "which tests failed and why" < build.log
 #     gask "where is the entitlement check enforced in this repo?"     (run from the repo root)
-#   GASK_MODEL=<id> picks a model. Read-only: runs in Gemini's plan mode, so it cannot edit files.
+#   GASK_MODEL=<id> picks a model. Read-only: it cannot edit files.
+#   Runs Gemini CLI, or Antigravity CLI (agy) when that is the one you have (TRIO_GEMINI_CLI=gemini|agy picks).
 import os
 import shutil
 import subprocess
@@ -23,9 +24,10 @@ def main(argv):
         args += ["-m", tc.checked_model(os.environ["GASK_MODEL"], "GASK_MODEL")]
     # inside a trio session, show this call in the Gemini pane (see trio-live); otherwise run it directly
     live = tc.live_start("gemini", prompt)
-    exe = tc.which("gemini")
+    agy = tc.gemini_program() == "agy"
+    exe = tc.which_agent("gemini")
     if not exe:
-        sys.stderr.write("gask: gemini is not installed\n")
+        sys.stderr.write("gask: neither gemini nor agy (Antigravity CLI) is installed; see: trio setup\n")
         if live:
             tc.live_end("gemini", 127)
         return 127
@@ -38,7 +40,11 @@ def main(argv):
     piped = tc.read_stdin_all("gask")
     if piped.strip():
         piped = tc.fence(piped)
-    if tc.is_batch(exe):
+    if agy:                        # Antigravity: everything on stdin, and trio sets its read-only limits (tc.agy_call)
+        model = os.environ.get("GASK_MODEL")
+        args, text = tc.agy_call(prompt + ("\n\n" + piped if piped else ""), None, model=tc.checked_model(model, "GASK_MODEL") if model else None)
+        data = text.encode("utf-8", "surrogateescape")
+    elif tc.is_batch(exe):
         # gemini is a .cmd shim: cmd.exe would parse the question, so it travels on stdin with the piped data
         args += ["-p", tc.STDIN_PROMPT]
         data = ((prompt + "\n\n" + piped) if piped else prompt + "\n").encode("utf-8", "surrogateescape")

@@ -3,7 +3,10 @@
 ## Unreleased
 
 ### Added
-- `trio setup` offers to install missing AI CLIs (Claude Code, Grok, Gemini CLI, Codex) with the vendor's own command for
+- **Antigravity CLI (`agy`) as the Gemini agent**, in its pane, `gask`, `team` and the MCP tools. trio uses it when Gemini CLI
+  is not installed, or with `TRIO_GEMINI_CLI=agy`. Background runs may read the project folder and nothing else is allowed:
+  no edits, no commands, no other tools. `trio -w` cannot give it its own worktree yet.
+- `trio setup` offers to install missing AI CLIs (Claude Code, Grok, Antigravity, Codex) with the vendor's own command for
   your system, and says how to sign in. `trio setup --install` does it without asking. `--yes` still installs nothing.
 - `trio doctor` and `trio agents` show the exact install command that fits your system, now including Grok's.
 

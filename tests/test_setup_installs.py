@@ -25,11 +25,11 @@ class PlanTests(unittest.TestCase):
     def test_the_command_fits_the_machine(self):
         self.assertEqual(self.plan("codex", "darwin", "brew", "npm")["show"], "brew install --cask codex")
         self.assertEqual(self.plan("claude", "darwin", "brew")["show"], "brew install --cask claude-code")
-        self.assertEqual(self.plan("gemini", "darwin", "brew")["show"], "brew install gemini-cli")
+        self.assertEqual(self.plan("gemini", "darwin", "brew")["show"], "brew install --cask antigravity-cli")
         self.assertEqual(self.plan("codex", "linux", "brew", "npm")["show"], "npm install -g @openai/codex")     # casks are for macOS
         self.assertEqual(self.plan("codex", "linux")["show"], "curl -fsSL https://chatgpt.com/codex/install.sh | sh")
         self.assertEqual(self.plan("grok", "darwin", "brew", "npm")["show"], "curl -fsSL https://x.ai/cli/unified/install.sh | bash")
-        self.assertEqual(self.plan("gemini", "linux")["show"], "npm install -g @google/gemini-cli")
+        self.assertEqual(self.plan("gemini", "linux", "npm")["show"], "curl -fsSL https://antigravity.google/cli/install.sh | bash")
         self.assertEqual(self.plan("claude", "win32", "winget", "npm")["argv"][:2], ["winget", "install"])
         self.assertIn("https://x.ai/cli/unified/install.ps1", self.plan("grok", "win32", "npm")["show"])
 
@@ -42,9 +42,9 @@ class PlanTests(unittest.TestCase):
                     self.assertTrue("argv" in p or p["url"].startswith("https://"))
                     self.assertTrue(tc.LOGIN_NOTES[c])
 
-    def test_a_missing_npm_is_explained(self):
-        with only(), mock.patch.object(sys, "platform", "linux"), mock.patch.object(tc, "is_windows", lambda: False):
-            self.assertIn("nodejs.org", tc.install_cli("gemini"))
+    def test_a_package_manager_that_vanished_is_explained(self):
+        with only(), mock.patch.object(tc, "install_plan", lambda n: {"argv": ["npm", "install"], "show": ""}):
+            self.assertIn("nodejs.org", tc.install_cli("codex"))
 
 
 class ScriptInstallTests(unittest.TestCase):
@@ -125,7 +125,7 @@ class OfferTests(unittest.TestCase):
         self.assertIn("gemini was not installed: the installer stopped with code 1", out)
         self.assertIn("Installed: grok, codex", out)
         self.assertIn("Sign in with ChatGPT", out)
-        self.assertNotIn("GEMINI_API_KEY", out)
+        self.assertNotIn("sign in with Google", out)
 
 
 @unittest.skipIf(os.name == "nt", "uses a shell script as the stub npm")

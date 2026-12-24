@@ -26,6 +26,7 @@ STD_REPO_DIRS = ("~/Documents/GitHub", "~/code", "~/src", "~/Developer")
 MCP_HELP = """To let your other agents call trio as tools (MCP server `trio-mcp`):
   Claude Code   claude mcp add --scope user trio -- trio-mcp
   Gemini CLI    gemini mcp add --scope user trio trio-mcp
+  Antigravity   agy mcp add trio trio-mcp
   Cursor        add to ~/.cursor/mcp.json:  {"mcpServers": {"trio": {"command": "trio-mcp"}}}
   Codex         codex mcp add trio -- trio-mcp
   Grok          grok mcp add trio trio-mcp"""
@@ -110,15 +111,15 @@ def offer_installs(d, interactive, everything):
         os.environ["PATH"] = os.pathsep.join([old_path] + [p for p in tc.new_tool_dirs() if p not in old_path.split(os.pathsep)])
         if problem:
             print("  %s was not installed: %s" % (c, problem))
-        elif not tc.which(c):
-            print("  the installer finished, but `%s` was not found; open a new terminal and run: trio doctor" % c)
+        elif not tc.which_agent(c):
+            print("  the installer finished, but `%s` was not found; open a new terminal and run: trio doctor" % tc.agent_program(c))
         else:
             done.append(c)
     if done:
         print("\nInstalled: " + ", ".join(done) + ". One step left for each, signing in:")
         for c in done:
             print("  %-7s %s" % (c, tc.LOGIN_NOTES[c]))
-        if any(not tc.which(c, path=old_path) for c in done):
+        if any(not tc.which_agent(c, path=old_path) for c in done):
             print("  Open a new terminal first, so it can find them.")
     return tc.detect()
 

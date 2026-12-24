@@ -91,8 +91,11 @@ a free local model. Missing CLIs are skipped.
 
 Missing one? `trio setup` shows the command for each missing CLI and offers to run it; `trio setup --install` installs all
 of them without asking. It uses each vendor's own package or installer, never `sudo`, and you sign in to each one yourself.
-Gemini CLI now needs an API key or a company licence: Google moved its free, AI Pro and AI Ultra plans to another tool,
-Antigravity CLI, which trio does not run as Gemini.
+
+**Google's CLI changed.** Since June 2026 its free, AI Pro and AI Ultra plans work in Antigravity CLI (`agy`), not in Gemini
+CLI (`gemini`), which now needs an API key or a company licence. trio's Gemini agent runs whichever you have; with both
+installed it uses `gemini`, and `TRIO_GEMINI_CLI=agy` switches it. In the background trio gives Antigravity read access to
+the project folder only and refuses edits, commands and other tools.
 
 Install from a checkout instead: `git clone https://github.com/Kolltiech/trio && cd trio && ./install.sh`.
 Scripts go to `~/.local/bin` (set `TRIO_BIN_DIR` to change it); the installer says so if that folder is
@@ -475,7 +478,8 @@ as data and never executed. **An environment variable of the same name always wi
 | `TRIO_TEAM_IN_PANE` | off | `1` makes `--in-pane` the default inside a trio session |
 | `TRIO_PANE_TIMEOUT` | `1800` | Seconds `team --in-pane` waits for an agent's report |
 | `TRIO_AGENTS_OFF` | off | `1` ignores the agents added with `trio add` |
-| `TRIO_GEMINI_APPROVAL` | unset (Gemini asks before each edit or command) | `auto_edit` = the Gemini pane edits files without asking; `yolo` = it runs every tool, shell commands included, without asking. Only choose `yolo` if you are happy for Gemini to run any command your shell can |
+| `TRIO_GEMINI_CLI` | `gemini` when installed, else `agy` | Which Google program is the Gemini agent: `gemini` (Gemini CLI) or `agy` (Antigravity CLI) |
+| `TRIO_GEMINI_APPROVAL` | unset (Gemini asks before each edit or command) | `auto_edit` = the Gemini pane edits files without asking; `yolo` = it runs every tool, shell commands included, without asking. Only choose `yolo` if you are happy for Gemini to run any command your shell can. With Antigravity both mean: edits files without asking, still asks before commands |
 | `TRIO_NAME_AGENTS` | `1` | `0` = do not start Claude Code with the project name. By default a project session starts Claude as `claude -n <folder name>` (only if your Claude Code has that flag), so its prompt box and `/resume` list show the project |
 | `TRIO_ON_START` | unset | Command run once in a background `auto` window when a session is created (replaces auto-training) |
 | `TRIO_STATUS` | `1` | `0` = `trio setup` leaves the agents' status rows alone |

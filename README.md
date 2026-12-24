@@ -30,7 +30,7 @@ trio                                    # a session with every agent you have in
   can use it.
 - **Lets your agents call each other.** `trio-mcp` gives Claude Code, Codex, Gemini CLI, Grok and Cursor
   tools to ask the others for help.
-- **Reviews pull requests in CI.** `uses: Kolltiech/trio@v0.2.0` posts a cross-model review on every PR
+- **Reviews pull requests in CI.** `uses: Kolltiech/trio@v0.3.0` posts a cross-model review on every PR
   ([setup](docs/github-action.md)).
 
 You bring the CLIs, already logged in to your own accounts. trio needs no servers, no accounts and no

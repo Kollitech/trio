@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — 23 December 2026
 
 ### Added
 - **Antigravity CLI (`agy`) as the Gemini agent**, in its pane, `gask`, `team` and the MCP tools. trio uses it when Gemini CLI

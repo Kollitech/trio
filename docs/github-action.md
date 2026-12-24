@@ -18,7 +18,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: Kolltiech/trio@v0.2.0
+      - uses: Kolltiech/trio@v0.3.0
         with:
           reviewer: claude          # or codex, gemini
           # checker: gemini         # optional second opinion from another model family

@@ -94,8 +94,8 @@ of them without asking. It uses each vendor's own package or installer, never `s
 
 **Google's CLI changed.** Since June 2026 its free, AI Pro and AI Ultra plans work in Antigravity CLI (`agy`), not in Gemini
 CLI (`gemini`), which now needs an API key or a company licence. trio's Gemini agent runs whichever you have; with both
-installed it uses `gemini`, and `TRIO_GEMINI_CLI=agy` switches it. In the background trio gives Antigravity read access to
-the project folder only and refuses edits, commands and other tools.
+installed it uses `gemini`, and `TRIO_GEMINI_CLI=agy` switches it. In the background trio lets Antigravity read the
+project folder (plus anything you have allowed in Antigravity's own settings) and refuses edits, commands and other tools.
 
 Install from a checkout instead: `git clone https://github.com/Kolltiech/trio && cd trio && ./install.sh`.
 Scripts go to `~/.local/bin` (set `TRIO_BIN_DIR` to change it); the installer says so if that folder is

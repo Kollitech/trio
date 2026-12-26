@@ -34,8 +34,8 @@ Automatic training (OFF until you enable it with `trio setup --train`, which rec
 excerpts of tracked files go to the teacher CLIs): when a trio session starts in a git repo, a local model and at
 least one teacher are available, and the last run for that repo is older than TRIO_TRAIN_EVERY_HOURS (default 20), a run starts in
 the background window `auto`. TRIO_TRAIN=0 turns it off. If you set TRIO_ON_START it is used instead.
-Stale means training is on but no run has finished within 2 x TRIO_TRAIN_EVERY_HOURS. A run that failed, a
---dry-run and a --replay do not count. A new session in a git repo says so in the TEAM strip every time; when
+Stale means training is on but no run has finished within 2 x TRIO_TRAIN_EVERY_HOURS. A run that failed (including one
+whose lessons could not be merged), a --dry-run and a --replay do not count. A new session in a git repo says so in the TEAM strip every time; when
 training is off it says that at most once a day. With TRIO_ON_START set, your script runs instead of the built-in
 training and trio cannot see what it does: unless trio itself finished a run recently, the state is "unknown"
 (said at most once a day, --status exit code 1). `trio doctor` shows one training line.
@@ -386,6 +386,8 @@ def run_train(root, tasks, teachers, log, dry_run, save_lessons=True):
                 summary["lessons"] = parse_lessons(out, all_lessons_text)
                 break
             note(f"  consolidation by {t} failed: {e}")
+        else:
+            summary["merge_failed"] = True          # there was something to learn and none of it was saved
         for text in summary["lessons"]:
             log.write("lesson", text=text, saved=not dry_run)
         if summary["lessons"] and not dry_run:
@@ -561,7 +563,8 @@ def _logged_success(pattern, now):
             start = next((r for r in recs if r.get("type") == "start"), {})
             if start.get("dry_run") or start.get("replay"):
                 continue
-            if any(r.get("type") == "summary" and r.get("overall") is not None for r in recs):
+            if any(r.get("type") == "summary" and r.get("overall") is not None and not r.get("merge_failed")
+                   for r in recs):
                 t = path.stat().st_mtime
                 if _usable_time(t, now):
                     return t
@@ -819,7 +822,7 @@ def do_train(root, args, auto=False):
     if summary["overall"] is None:
         note("trio train: no teacher produced a usable grade")
         return 1
-    if not args.dry_run and not replay_of:      # only a run that can save lessons counts as "last run"
+    if not args.dry_run and not replay_of and not summary.get("merge_failed"):      # only a run that can save lessons counts as "last run"
         try:
             success_path(root).parent.mkdir(parents=True, exist_ok=True)
             tc.write_text(success_path(root), str(time.time()))

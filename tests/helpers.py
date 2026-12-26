@@ -81,6 +81,8 @@ elif "Reply in EXACTLY this format" in prompt:
     n = {{"gemini": 6, "grok": 8, "claude": 7, "codex": 9}}.get(name, 5)
     emit("SCORE: %d/10\\nCORRECTIONS: be more careful\\nLESSONS:\\n- Prefer small pure functions\\n- Always handle empty input (%s)" % (n, name))
 elif "Merge the proposals" in prompt:
+    if os.environ.get("STUB_MERGE_FAIL"):
+        sys.stderr.write("boom"); sys.exit(3)
     if mode == "many":
         for i in range(9):
             print("LESSON: Distinct lesson number %d about naming things well" % i)

@@ -578,6 +578,18 @@ class StatusTests(TrainBase):
         self.assertIn("none finished yet", r.stdout)
         self.assertIn("ran recently", self.train("--auto").stderr)
 
+    def test_a_run_that_could_not_save_any_lesson_is_not_a_last_run(self):
+        self.consent()
+        os.environ["STUB_MERGE_FAIL"] = "1"
+        r = self.train("--auto")
+        self.assertIn("consolidation by", r.stderr)
+        self.assertFalse(tt.success_path(self.root).exists())
+        self.assertIsNone(tt.last_success(self.root))       # nor through the run log
+        self.assertEqual(self.train("--status").returncode, 1)
+        del os.environ["STUB_MERGE_FAIL"]
+        self.assertEqual(self.train().returncode, 0)
+        self.assertEqual(self.train("--status").returncode, 0)
+
     def test_success_is_recorded_but_not_for_dry_run_or_replay(self):
         r = self.train("--dry-run")
         self.assertEqual(r.returncode, 0, r.stderr)

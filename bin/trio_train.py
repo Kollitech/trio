@@ -36,7 +36,9 @@ least one teacher are available, and the last run for that repo is older than TR
 the background window `auto`. TRIO_TRAIN=0 turns it off. If you set TRIO_ON_START it is used instead.
 Stale means training is on but no run has finished within 2 x TRIO_TRAIN_EVERY_HOURS. A run that failed, a
 --dry-run and a --replay do not count. A new session in a git repo says so in the TEAM strip every time; when
-training is off it says that at most once a day. `trio doctor` shows one training line.
+training is off it says that at most once a day. With TRIO_ON_START set, your script runs instead of the built-in
+training and trio cannot see what it does: unless trio itself finished a run recently, the state is "unknown"
+(said at most once a day, --status exit code 1). `trio doctor` shows one training line.
 Config keys (see `trio setup`): TEAM_LOCAL_URL, TEAM_LOCAL_MODEL, TRIO_TEACHERS, TRIO_TRAIN,
 TRIO_TRAIN_EVERY_HOURS, TRIO_LESSONS_MAX_BYTES.
 """
@@ -93,8 +95,8 @@ def success_path(root):
     return train_dir() / "success" / tc.project_slug(root)
 
 
-def off_notice_path():
-    return train_dir() / "off-notice"
+def notice_path():
+    return train_dir() / "notice"
 
 
 # ---------- parsing teacher output ----------------------------------------------------------------
@@ -566,14 +568,21 @@ def last_success(root=None):
     return max(times) if times else _logged_success("*.jsonl")
 
 
+REPLACED = "trio's own runs are replaced by TRIO_ON_START; trio cannot see whether that script trains"
+
+
 def train_status(root=None, now=None):
-    """{"on", "last" (time or None), "stale"}. Stale = on, and no finished run within 2 x the interval."""
+    """{"on", "last" (time or None), "stale", "replaced"}. Stale = on, and no finished run within 2 x the
+    interval. Replaced = the same, but TRIO_ON_START runs instead of trio's own training, so trio cannot tell
+    (not on native Windows, where that script does not run)."""
     now = time.time() if now is None else now
     on = auto_enabled()
     last = last_success(root)
     # an interval of 0 means "every session", not "stale the second after a run"
     limit = 2 * (interval_seconds() or 20 * 3600.0)
-    return {"on": on, "last": last, "stale": on and (last is None or now - last > limit)}
+    old = on and (last is None or now - last > limit)
+    replaced = old and bool(os.environ.get("TRIO_ON_START")) and not tc.is_windows()
+    return {"on": on, "last": last, "stale": old and not replaced, "replaced": replaced}
 
 
 def _span(seconds):
@@ -593,10 +602,10 @@ def status_text(root, now=None):
     stamp = _read_time(stamp_path(root))
     if not st["on"]:
         due = "not scheduled while training is off"
-    elif os.environ.get("TRIO_ON_START"):
-        due = "not scheduled: TRIO_ON_START is set and replaces the built-in run"
     elif tc.is_windows():
         due = "not scheduled: automatic runs need tmux (WSL2); run `trio train`"
+    elif os.environ.get("TRIO_ON_START"):
+        due = "not scheduled: TRIO_ON_START is set and replaces the built-in run"
     else:
         wait = 0 if stamp is None else stamp + interval_seconds() - now
         due = "now (at your next trio session in this repo)" if wait <= 0 else (
@@ -604,11 +613,13 @@ def status_text(root, now=None):
     lines.append("next due  " + due)
     if not st["on"]:
         lines.append("stale     no (training is off)")
+    elif st["replaced"]:
+        lines.append("stale     unknown (TRIO_ON_START replaces the built-in run)")
     elif st["stale"]:
         lines.append("stale     YES: no finished run within twice the interval (run: trio train)")
     else:
         lines.append("stale     no")
-    return lines, 0 if st["on"] and not st["stale"] else 1
+    return lines, 0 if st["on"] and not (st["stale"] or st["replaced"]) else 1
 
 
 def doctor_line(root=None, now=None):
@@ -617,6 +628,8 @@ def doctor_line(root=None, now=None):
     st = train_status(root, now)
     if not st["on"]:
         return "off (enable: trio setup --train)"
+    if st["replaced"]:
+        return f"unknown: {REPLACED}"
     if root is None and st["last"] is None:
         return "on, no finished run yet (runs start with a trio session in a git repo)"
     if st["last"] is None:
@@ -630,25 +643,30 @@ def doctor_line(root=None, now=None):
 
 
 def start_notice(root, now=None):
-    """The line a new session shows for this repo, or None. "off" is said at most once a day per machine
-    (someone who chose off is not nagged); "stale" every time."""
+    """The line a new session shows for this repo, or None. "stale" is said every time; "off" and "replaced by
+    TRIO_ON_START" are the user's own choices, so each is said at most once a day per machine."""
     now = time.time() if now is None else now
     st = train_status(root, now)
+    if st["stale"]:
+        age = "no finished run yet" if st["last"] is None else f"last run {_span(now - st['last'])} ago"
+        return f"training: STALE, {age} (run: trio train; details: trio train --status)"
     if not st["on"]:
-        today = time.strftime("%Y-%m-%d", time.localtime(now))
-        path = off_notice_path()
-        try:
-            if tc.read_text(path).strip() == today:
-                return None
-        except OSError:
-            pass
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tc.write_text(path, today)          # before showing it: if this cannot be saved, stay quiet
-        return f"training: off, your local model is not learning (enable: {ENABLE_HINT})"
-    if not st["stale"]:
+        reason, line = "off", f"training: background training is off (enable: {ENABLE_HINT})"
+    elif st["replaced"]:
+        reason, line = "replaced", f"training: {REPLACED}"
+    else:
         return None
-    age = "no finished run yet" if st["last"] is None else f"last run {_span(now - st['last'])} ago"
-    return f"training: STALE, {age} (run: trio train; details: trio train --status)"
+    seen = f"{time.strftime('%Y-%m-%d', time.localtime(now))} {reason}"
+    path = notice_path()
+    try:
+        if seen in tc.read_text(path).splitlines():
+            return None
+        old = [x for x in tc.read_text(path).splitlines() if x.startswith(seen[:10])]
+    except OSError:
+        old = []
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tc.write_text(path, "\n".join(old + [seen]) + "\n")     # before showing it: if this cannot be saved, stay quiet
+    return line
 
 
 # ---------- main ----------------------------------------------------------------------------------

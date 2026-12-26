@@ -434,7 +434,7 @@ class StatusTests(TrainBase):
         self.assertEqual(tt.doctor_line(self.root, now=self.NOW), "STALE: last run 25 days ago")
         for _ in range(2):                                  # stale is said every time
             self.assertIn("STALE, last run 25 days ago", tt.start_notice(self.root, now=self.NOW))
-        self.assertFalse(tt.off_notice_path().exists())
+        self.assertFalse(tt.notice_path().exists())
 
     def test_the_interval_setting_moves_the_stale_line(self):
         self.consent()
@@ -466,11 +466,35 @@ class StatusTests(TrainBase):
         text, code = self.status()
         self.assertEqual(code, 1)
         self.assertIn("training  off (enable: trio setup --train)", text)
-        self.assertFalse(tt.off_notice_path().exists())     # status changes nothing
-        self.assertIn("training: off", tt.start_notice(self.root, now=self.NOW))
+        self.assertFalse(tt.notice_path().exists())     # status changes nothing
+        self.assertIn("training: background training is off", tt.start_notice(self.root, now=self.NOW))
         self.assertIsNone(tt.start_notice(self.root, now=self.NOW + 1))
         self.assertIsNone(tt.start_notice(self.tmp / "other", now=self.NOW + 1))      # once per machine
-        self.assertIn("training: off", tt.start_notice(self.root, now=self.NOW + 26 * self.HOUR))
+        self.assertIn("training: background training is off", tt.start_notice(self.root, now=self.NOW + 26 * self.HOUR))
+
+    def test_on_start_script_without_a_trio_run_is_unknown_not_stale(self):
+        if tc.is_windows():
+            self.skipTest("TRIO_ON_START is not run on native Windows")
+        self.assertIn("is off", tt.start_notice(self.root, now=self.NOW))
+        self.consent()
+        os.environ["TRIO_ON_START"] = "my-script"
+        text, code = self.status()
+        self.assertEqual(code, 1, text)
+        self.assertIn("stale     unknown (TRIO_ON_START", text)
+        line = tt.start_notice(self.root, now=self.NOW + 1)     # an "off" line that day does not hide this one
+        self.assertIn("TRIO_ON_START", line)
+        self.assertNotIn("STALE", line)
+        self.assertIsNone(tt.start_notice(self.root, now=self.NOW + 2))
+        self.assertTrue(tt.doctor_line(self.root, now=self.NOW).startswith("unknown: "))
+        self.assertNotIn("STALE", tt.doctor_line(self.root, now=self.NOW))
+
+    def test_on_start_script_with_a_recent_trio_run_is_fine(self):
+        self.consent()
+        os.environ["TRIO_ON_START"] = "my-script"
+        self.put(tt.success_path(self.root), 5)
+        self.assertEqual(self.status()[1], 0)
+        self.assertIsNone(tt.start_notice(self.root, now=self.NOW))
+        self.assertEqual(tt.doctor_line(self.root, now=self.NOW), "ok, last run 5 h ago")
 
     def test_environment_can_switch_it_off(self):
         self.consent()

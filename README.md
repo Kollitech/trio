@@ -199,7 +199,7 @@ you can ask for it from inside an agent. It never replaces a command file you al
 | `gask`, `xask`, `cask "question"` | One-shot, read-only answers from Gemini, Grok and Codex. Pipe a file in: `git diff | xask "review this"`. |
 | `lask "question"` | One-shot answer from your local model with its lessons injected. `lask -i` chats, `lask --lessons` shows what would be injected. |
 | `trio train` | Practice tasks, graded by the cloud CLIs, saved as lessons (see Training). |
-| `trio train --status` | Read-only: is background training on, when did it last finish for this repo, when is it next due, is it stale. Exit code 0 = fine, 1 = stale or off. |
+| `trio train --status` | Read-only: is background training on, when did it last finish for this repo, when is it next due, is it stale. Exit code 0 = fine, 1 = stale, off or unknown. |
 | `trio mcp` / `trio-mcp` | The MCP server (see below). |
 
 ### How `team` routes
@@ -398,6 +398,8 @@ one-line notice about what is sent.
 background training is off (at most once a day) or stale (every time). Stale means training is on but no run
 has finished for this repo within twice `TRIO_TRAIN_EVERY_HOURS`; a run that failed, `--dry-run` and
 `--replay` do not count. `trio doctor` shows one training line, and `trio train --status` shows the details.
+If you set `TRIO_ON_START`, your script runs instead of the built-in training and trio cannot see what it does:
+unless trio itself finished a run recently, all three say the state is unknown rather than stale.
 None of these turns training on or sends anything anywhere. On native Windows there are no automatic runs, so
 with training enabled a repo shows as stale until you run `trio train` yourself.
 

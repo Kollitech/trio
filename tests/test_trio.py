@@ -253,7 +253,7 @@ class SessionCommandTests(TrioCase):
         repo = self.git_repo("noticed")
         first = self.trio("welcome", cwd=repo)
         self.assertEqual(first.returncode, 0, first.stderr)
-        self.assertIn("training: off", first.stdout)
+        self.assertIn("training: background training is off", first.stdout)
         self.assertIn("trio setup --train", first.stdout)
         self.assertNotIn("training:", self.trio("welcome", cwd=repo).stdout)
         self.assertFalse((self.cfg / "trio" / "config").exists())      # saying it never turns it on

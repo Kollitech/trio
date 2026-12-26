@@ -389,6 +389,237 @@ class TrainRunTests(TrainBase):
             self.assertIn(needle, r.stdout)
 
 
+class StatusTests(TrainBase):
+    NOW = 1_800_000_000.0
+    HOUR = 3600.0
+
+    def setUp(self):
+        super().setUp()
+        self.root = tc.project_root(self.repo)
+
+    def consent(self, value="1"):
+        (self.cfg / "trio").mkdir(exist_ok=True)
+        (self.cfg / "trio" / "config").write_text(f"TRIO_TRAIN={value}\n")
+
+    def put(self, path, hours_ago, now=None):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(str((self.NOW if now is None else now) - hours_ago * self.HOUR))
+
+    def status(self):
+        lines, code = tt.status_text(self.root, now=self.NOW)
+        return "\n".join(lines), code
+
+    def test_fresh(self):
+        self.consent()
+        self.put(tt.success_path(self.root), 5)
+        self.put(tt.stamp_path(self.root), 5)
+        text, code = self.status()
+        self.assertEqual(code, 0, text)
+        for want in ("training  on", "last run  5 h ago", "next due  in 15 h", "stale     no"):
+            if not (tc.is_windows() and want.startswith("next due")):
+                self.assertIn(want, text)
+        self.assertEqual(tt.doctor_line(self.root, now=self.NOW), "ok, last run 5 h ago")
+        self.assertIsNone(tt.start_notice(self.root, now=self.NOW))
+
+    def test_stale_after_twice_the_interval(self):
+        self.consent()
+        self.put(tt.success_path(self.root), 40)
+        self.assertEqual(self.status()[1], 0)
+        self.put(tt.success_path(self.root), 25 * 24)
+        self.put(tt.stamp_path(self.root), 25 * 24)
+        text, code = self.status()
+        self.assertEqual(code, 1, text)
+        self.assertIn("stale     YES", text)
+        self.assertIn("last run  25 days ago", text)
+        self.assertEqual(tt.doctor_line(self.root, now=self.NOW), "STALE: last run 25 days ago")
+        for _ in range(2):                                  # stale is said every time
+            self.assertIn("STALE, last run 25 days ago", tt.start_notice(self.root, now=self.NOW))
+        self.assertFalse(tt.notice_path().exists())
+
+    def test_the_interval_setting_moves_the_stale_line(self):
+        self.consent()
+        os.environ["TRIO_TRAIN_EVERY_HOURS"] = "2"
+        self.put(tt.success_path(self.root), 3)
+        self.assertEqual(self.status()[1], 0)
+        self.put(tt.success_path(self.root), 5)
+        self.assertEqual(self.status()[1], 1)
+        os.environ["TRIO_TRAIN_EVERY_HOURS"] = "0"          # "every session" is not "stale at once"
+        self.assertEqual(self.status()[1], 0)
+
+    BAD_TIMES = (str(NOW + 400 * 86400), "inf", "-inf", "nan", "1e400", "-1e300")
+
+    def test_a_time_that_cannot_be_right_is_never_fresh(self):
+        self.consent()
+        for bad in self.BAD_TIMES:
+            for p in (tt.success_path(self.root), tt.stamp_path(self.root)):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(bad)
+            text, code = self.status()
+            self.assertEqual(code, 1, (bad, text))
+            self.assertIn("none finished yet", text, bad)
+            self.assertTrue(tt.doctor_line(self.root, now=self.NOW).startswith("STALE"), bad)
+            self.assertTrue(tt.doctor_line(None, now=self.NOW).startswith("on, no finished run"), bad)
+            self.assertIn("STALE", tt.start_notice(self.root, now=self.NOW), bad)
+            self.assertTrue(tt.auto_due(self.root, now=self.NOW), bad)      # else nothing would ever run again
+
+    def test_a_clock_a_little_ahead_is_accepted(self):
+        self.consent()
+        self.put(tt.success_path(self.root), -0.05)
+        self.assertEqual(self.status()[1], 0)
+
+    def test_a_run_log_dated_in_the_future_does_not_count(self):
+        self.consent()
+        tt.runs_dir().mkdir(parents=True)
+        log = tt.runs_dir() / f"2027-{tc.project_slug(self.root)}.jsonl"
+        log.write_text('{"type": "start"}\n{"type": "summary", "overall": 7}\n')
+        os.utime(log, (self.NOW - self.HOUR, self.NOW - self.HOUR))
+        self.assertEqual(self.status()[1], 0)
+        os.utime(log, (self.NOW + 400 * 86400, self.NOW + 400 * 86400))
+        self.assertEqual(self.status()[1], 1)
+
+    def test_an_interval_that_is_not_a_usable_number_means_the_default(self):
+        self.consent()
+        self.put(tt.success_path(self.root), 25 * 24)
+        self.put(tt.stamp_path(self.root), 21)
+        for bad in ("inf", "-inf", "nan", "1e400", "1e308"):
+            os.environ["TRIO_TRAIN_EVERY_HOURS"] = bad
+            self.assertEqual(tt.interval_seconds(), 20 * 3600, bad)
+            text, code = self.status()
+            self.assertEqual(code, 1, (bad, text))
+            self.assertTrue(tt.auto_due(self.root, now=self.NOW), bad)
+            r = self.train("--status")
+            self.assertEqual((r.returncode, "Traceback" in r.stderr), (1, False), (bad, r.stderr))
+
+    def test_status_command_survives_bad_stamps(self):
+        self.consent()
+        for bad in self.BAD_TIMES[1:]:
+            for p in (tt.success_path(self.root), tt.stamp_path(self.root)):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(bad)
+            r = self.train("--status")
+            self.assertEqual((r.returncode, r.stderr), (1, ""), bad)
+
+    def test_on_but_never_finished_is_stale(self):
+        self.consent()
+        self.put(tt.stamp_path(self.root), 1)               # tried, did not finish
+        text, code = self.status()
+        self.assertEqual(code, 1, text)
+        self.assertIn("none finished yet", text)
+        self.assertIn("no finished run yet", tt.start_notice(self.root, now=self.NOW))
+        self.assertEqual(tt.doctor_line(self.root, now=self.NOW), "STALE: no finished run yet for this repo")
+        self.assertNotIn("STALE", tt.doctor_line(None, now=self.NOW))     # outside a repo: no false alarm
+
+    def test_doctor_outside_a_repo_uses_the_newest_run_anywhere(self):
+        self.consent()
+        self.put(tt.success_path(self.tmp / "one"), 100)
+        self.put(tt.success_path(self.tmp / "two"), 3)
+        self.assertEqual(tt.doctor_line(None, now=self.NOW), "ok, last run 3 h ago")
+
+    def test_off_is_said_once_a_day(self):
+        text, code = self.status()
+        self.assertEqual(code, 1)
+        self.assertIn("training  off (enable: trio setup --train)", text)
+        self.assertFalse(tt.notice_path().exists())     # status changes nothing
+        self.assertIn("training: background training is off", tt.start_notice(self.root, now=self.NOW))
+        self.assertIsNone(tt.start_notice(self.root, now=self.NOW + 1))
+        self.assertIsNone(tt.start_notice(self.tmp / "other", now=self.NOW + 1))      # once per machine
+        self.assertIn("training: background training is off", tt.start_notice(self.root, now=self.NOW + 26 * self.HOUR))
+
+    def test_on_start_script_without_a_trio_run_is_unknown_not_stale(self):
+        if tc.is_windows():
+            self.skipTest("TRIO_ON_START is not run on native Windows")
+        self.assertIn("is off", tt.start_notice(self.root, now=self.NOW))
+        self.consent()
+        os.environ["TRIO_ON_START"] = "my-script"
+        text, code = self.status()
+        self.assertEqual(code, 1, text)
+        self.assertIn("stale     unknown (trio cannot see training that a TRIO_ON_START command runs)", text)
+        line = tt.start_notice(self.root, now=self.NOW + 1)     # an "off" line that day does not hide this one
+        self.assertEqual(line, "training: trio cannot see training that a TRIO_ON_START command runs")
+        self.assertNotIn("STALE", line)
+        self.assertIsNone(tt.start_notice(self.root, now=self.NOW + 2))
+        self.assertTrue(tt.doctor_line(self.root, now=self.NOW).startswith("unknown: "))
+        self.assertNotIn("STALE", tt.doctor_line(self.root, now=self.NOW))
+
+    def test_on_start_script_with_a_recent_trio_run_is_fine(self):
+        self.consent()
+        os.environ["TRIO_ON_START"] = "my-script"
+        self.put(tt.success_path(self.root), 5)
+        self.assertEqual(self.status()[1], 0)
+        self.assertIsNone(tt.start_notice(self.root, now=self.NOW))
+        self.assertEqual(tt.doctor_line(self.root, now=self.NOW), "ok, last run 5 h ago")
+
+    def test_environment_can_switch_it_off(self):
+        self.consent()
+        os.environ["TRIO_TRAIN"] = "0"
+        self.assertIn("training  off", self.status()[0])
+
+    def test_status_exit_codes_on_the_command_line(self):
+        r = self.train("--status")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("training  off", r.stdout)
+        self.consent()
+        self.put(tt.success_path(self.root), 2, now=time.time())
+        r = self.train("--status")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("last run  2 h ago", r.stdout)
+        self.assertEqual(self.fake.requests, [])            # no local model call
+        self.assertFalse((self.tmp / "stub.log").exists())  # no cloud CLI call
+
+    def test_failed_auto_run_is_not_a_last_run_and_is_not_retried_hot(self):
+        self.consent()
+        for n in ("CLAUDE", "GROK", "GEMINI"):
+            os.environ["STUB_" + n] = "garbage"
+        self.assertNotEqual(self.train("--auto").returncode, 0)
+        self.assertTrue(tt.stamp_path(self.root).exists())
+        self.assertFalse(tt.success_path(self.root).exists())
+        r = self.train("--status")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("none finished yet", r.stdout)
+        self.assertIn("ran recently", self.train("--auto").stderr)
+
+    def test_a_run_that_could_not_save_any_lesson_is_not_a_last_run(self):
+        self.consent()
+        os.environ["STUB_MERGE_FAIL"] = "1"
+        r = self.train("--auto")
+        self.assertIn("consolidation by", r.stderr)
+        self.assertFalse(tt.success_path(self.root).exists())
+        self.assertIsNone(tt.last_success(self.root))       # nor through the run log
+        self.assertEqual(self.train("--status").returncode, 1)
+        del os.environ["STUB_MERGE_FAIL"]
+        self.assertEqual(self.train().returncode, 0)
+        self.assertEqual(self.train("--status").returncode, 0)
+
+    def test_success_is_recorded_but_not_for_dry_run_or_replay(self):
+        r = self.train("--dry-run")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(tt.success_path(self.root).exists())
+        self.assertIsNone(tt.last_success(self.root))       # the run log of a dry run does not count either
+        r = self.train()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        before = tt.success_path(self.root).read_text()
+        time.sleep(0.05)
+        r = self.train("--replay", "last")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(tt.success_path(self.root).read_text(), before)
+
+    def test_older_run_logs_count_when_there_is_no_success_stamp(self):
+        self.assertEqual(self.train().returncode, 0)
+        tt.success_path(self.root).unlink()
+        self.assertAlmostEqual(tt.last_success(self.root), time.time(), delta=300)
+        self.assertAlmostEqual(tt.last_success(None), time.time(), delta=300)
+        self.assertIsNone(tt.last_success(self.tmp / "never-trained"))
+
+    def test_broken_files_do_not_break_status(self):
+        self.consent()
+        for p in (tt.success_path(self.root), tt.stamp_path(self.root)):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("garbage")
+        tt.runs_dir().mkdir(parents=True)
+        (tt.runs_dir() / f"2026-{tc.project_slug(self.root)}.jsonl").write_text("[1]\nnot json\n")
+        self.assertEqual(self.status()[1], 1)
+
+
 class AutoTrainTests(TrainBase):
     def setUp(self):
         super().setUp()

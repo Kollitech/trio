@@ -249,6 +249,50 @@ class SessionCommandTests(TrioCase):
         self.trio("close", stdin="beta\n")
         self.assertIn("kill-session -t =ai-beta", self.tlog())
 
+    def test_welcome_says_when_training_is_off_once_a_day(self):
+        repo = self.git_repo("noticed")
+        first = self.trio("welcome", cwd=repo)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn("training: background training is off", first.stdout)
+        self.assertIn("trio setup --train", first.stdout)
+        self.assertNotIn("training:", self.trio("welcome", cwd=repo).stdout)
+        self.assertFalse((self.cfg / "trio" / "config").exists())      # saying it never turns it on
+
+    def test_welcome_says_stale_every_time_and_nothing_when_fresh(self):
+        import trio_common as tc
+        import trio_train as tt
+        repo = self.git_repo("trained")
+        (self.cfg / "trio").mkdir()
+        (self.cfg / "trio" / "config").write_text("TRIO_TRAIN=1\n")
+        for _ in range(2):
+            self.assertIn("training: STALE", self.trio("welcome", cwd=repo).stdout)
+        stamp = tt.success_path(tc.project_root(repo))
+        stamp.parent.mkdir(parents=True)
+        stamp.write_text(str(time.time()))
+        r = self.trio("welcome", cwd=repo)
+        self.assertNotIn("training:", r.stdout)
+        self.assertIn("trio \u00b7 trained", r.stdout)
+
+    def test_welcome_training_line_asks_no_model_and_swallows_errors(self):
+        from helpers import FakeOllama
+        repo = self.git_repo("quiet")
+        fake = FakeOllama()
+        self.addCleanup(fake.close)
+        hits = []
+        get = fake.server.RequestHandlerClass.do_GET
+        fake.server.RequestHandlerClass.do_GET = lambda h: (hits.append(h.path), get(h))
+        os.environ["TEAM_LOCAL_URL"] = fake.url
+        (self.data / "trio").write_text("a file where the data folder should be")
+        r = self.trio("welcome", cwd=repo)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertNotIn("training:", r.stdout)             # it cannot remember having said it, so it stays quiet
+        (self.cfg / "trio").mkdir(exist_ok=True)
+        (self.cfg / "trio" / "config").write_text("TRIO_TRAIN=1\n")
+        r = self.trio("welcome", cwd=repo)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertIn("training: STALE", r.stdout)
+        self.assertEqual(hits + fake.requests, [])
+
     def test_welcome_plain_and_project(self):
         r = self.trio("welcome", cwd=self.tmp)
         self.assertEqual(r.returncode, 0)

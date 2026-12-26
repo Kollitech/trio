@@ -1,4 +1,5 @@
 """trio train [--tasks N] [--task-file PATH] [--replay RUN|last] [--teachers a,b,c] [--dry-run]
+trio train --status
 
 Teach your local model about the repo you are in. This is LESSON MEMORY, not weight training: nothing
 about the model changes. Cloud CLIs act as teachers, and what they correct is saved as short lessons
@@ -23,6 +24,8 @@ What a run does
 no new lessons.
 --dry-run does everything except saving lessons (the log is still written, so you can inspect it).
 --auto is what a trio session runs in the background: it does nothing unless a run is due (see below).
+--status only reads and prints: background training on or off, the last finished run for this repo, when the next
+is due, and whether it is stale. Exit code 0 = fine, 1 = stale or off.
 
 Cost: N + N x (teachers) + 1 cloud calls on your own subscriptions (about 10 for the defaults with two
 teachers), plus N local calls. Prompts that leave your machine go only to the teacher CLIs you installed.
@@ -31,11 +34,17 @@ Automatic training (OFF until you enable it with `trio setup --train`, which rec
 excerpts of tracked files go to the teacher CLIs): when a trio session starts in a git repo, a local model and at
 least one teacher are available, and the last run for that repo is older than TRIO_TRAIN_EVERY_HOURS (default 20), a run starts in
 the background window `auto`. TRIO_TRAIN=0 turns it off. If you set TRIO_ON_START it is used instead.
+Stale means training is on but no run has finished within 2 x TRIO_TRAIN_EVERY_HOURS. A run that failed (including one
+whose lessons could not be merged), a --dry-run and a --replay do not count. A new session in a git repo says so in the TEAM strip every time; when
+training is off it says that at most once a day. With TRIO_ON_START set, your script runs instead of the built-in
+training and trio cannot see what it does: unless trio itself finished a run recently, the state is "unknown"
+(said at most once a day, --status exit code 1). `trio doctor` shows one training line.
 Config keys (see `trio setup`): TEAM_LOCAL_URL, TEAM_LOCAL_MODEL, TRIO_TEACHERS, TRIO_TRAIN,
 TRIO_TRAIN_EVERY_HOURS, TRIO_LESSONS_MAX_BYTES.
 """
 import argparse
 import json
+import math
 import os
 import random
 import re
@@ -79,6 +88,16 @@ def stamp_path(root):
 
 def lock_dir():
     return train_dir() / "lock.d"
+
+
+def success_path(root):
+    """When the last run that finished for this repo ended. Separate from the start stamp: a failed run has
+    a stamp (so it is not retried hot) but no success."""
+    return train_dir() / "success" / tc.project_slug(root)
+
+
+def notice_path():
+    return train_dir() / "notice"
 
 
 # ---------- parsing teacher output ----------------------------------------------------------------
@@ -367,6 +386,8 @@ def run_train(root, tasks, teachers, log, dry_run, save_lessons=True):
                 summary["lessons"] = parse_lessons(out, all_lessons_text)
                 break
             note(f"  consolidation by {t} failed: {e}")
+        else:
+            summary["merge_failed"] = True          # there was something to learn and none of it was saved
         for text in summary["lessons"]:
             log.write("lesson", text=text, saved=not dry_run)
         if summary["lessons"] and not dry_run:
@@ -414,16 +435,33 @@ def auto_enabled():
 
 
 def interval_seconds():
-    return max(0.0, tc.env_float("TRIO_TRAIN_EVERY_HOURS", 20.0)) * 3600
+    hours = tc.env_float("TRIO_TRAIN_EVERY_HOURS", 20.0)
+    if not math.isfinite(hours * 2 * 3600):       # nan, inf, or too big to work with: the default
+        hours = 20.0
+    return max(0.0, hours) * 3600
 
 
 def auto_due(root, now=None):
     now = time.time() if now is None else now
+    last = _read_time(stamp_path(root), now)
+    return last is None or now - last >= interval_seconds()
+
+
+CLOCK_SLACK = 300      # seconds a recorded time may be ahead of the clock
+
+
+def _usable_time(t, now):
+    """A recorded time that can be believed: a finite number, not negative and not in the future."""
+    return math.isfinite(t) and 0 <= t <= now + CLOCK_SLACK
+
+
+def _read_time(path, now):
+    """The time a stamp file holds, or None when it is missing or cannot be believed."""
     try:
-        last = float(tc.read_text(stamp_path(root)).strip())
+        t = float(tc.read_text(path).strip())
     except (OSError, ValueError):
-        return True
-    return now - last >= interval_seconds()
+        return None
+    return t if _usable_time(t, now) else None
 
 
 def _pid_alive_windows(pid):
@@ -507,6 +545,147 @@ def auto_ready(root):
     return None
 
 
+# ---------- status --------------------------------------------------------------------------------
+# Read-only and local: no network, no local-model probe, no cloud CLI.
+
+ENABLE_HINT = "trio setup --train"
+
+
+def _logged_success(pattern, now):
+    """Time of the newest run log that records a finished, lesson-saving run, or None. For runs made before
+    success stamps existed."""
+    d = runs_dir()
+    if not d.is_dir():
+        return None
+    for path in sorted(d.glob(pattern), reverse=True)[:20]:      # names start with the run time
+        try:
+            recs = read_log(path)
+            start = next((r for r in recs if r.get("type") == "start"), {})
+            if start.get("dry_run") or start.get("replay"):
+                continue
+            if any(r.get("type") == "summary" and r.get("overall") is not None and not r.get("merge_failed")
+                   for r in recs):
+                t = path.stat().st_mtime
+                if _usable_time(t, now):
+                    return t
+        except (OSError, AttributeError):
+            continue
+    return None
+
+
+def last_success(root=None, now=None):
+    """Time of the last finished run for this repo (root=None: for any repo on this machine), or None."""
+    now = time.time() if now is None else now
+    if root is not None:
+        t = _read_time(success_path(root), now)
+        return t if t is not None else _logged_success(f"*-{tc.project_slug(root)}.jsonl", now)
+    d = train_dir() / "success"
+    times = [_read_time(p, now) for p in d.iterdir()] if d.is_dir() else []
+    times = [t for t in times if t is not None]
+    return max(times) if times else _logged_success("*.jsonl", now)
+
+
+REPLACED = "trio cannot see training that a TRIO_ON_START command runs"
+
+
+def train_status(root=None, now=None):
+    """{"on", "last" (time or None), "stale", "replaced"}. Stale = on, and no finished run within 2 x the
+    interval. Replaced = the same, but TRIO_ON_START runs instead of trio's own training, so trio cannot tell
+    (not on native Windows, where that script does not run)."""
+    now = time.time() if now is None else now
+    on = auto_enabled()
+    last = last_success(root, now)
+    # an interval of 0 means "every session", not "stale the second after a run"
+    limit = 2 * (interval_seconds() or 20 * 3600.0)
+    old = on and (last is None or now - last > limit)
+    replaced = old and bool(os.environ.get("TRIO_ON_START")) and not tc.is_windows()
+    return {"on": on, "last": last, "stale": old and not replaced, "replaced": replaced}
+
+
+def _span(seconds):
+    hours = int(max(0.0, seconds) // 3600)
+    if hours < 48:
+        return f"{hours} h"
+    return f"{hours // 24} days"
+
+
+def status_text(root, now=None):
+    """-> (lines for `trio train --status`, exit code: 0 fresh, 1 stale or off)."""
+    now = time.time() if now is None else now
+    st = train_status(root, now)
+    lines = [f"repo      {Path(root).name}"]
+    lines.append("training  on" if st["on"] else f"training  off (enable: {ENABLE_HINT})")
+    lines.append("last run  " + ("none finished yet" if st["last"] is None else f"{_span(now - st['last'])} ago"))
+    stamp = _read_time(stamp_path(root), now)
+    if not st["on"]:
+        due = "not scheduled while training is off"
+    elif tc.is_windows():
+        due = "not scheduled: automatic runs need tmux (WSL2); run `trio train`"
+    elif os.environ.get("TRIO_ON_START"):
+        due = "not scheduled: TRIO_ON_START is set and replaces the built-in run"
+    else:
+        wait = 0 if stamp is None else stamp + interval_seconds() - now
+        due = "now (at your next trio session in this repo)" if wait <= 0 else (
+            "in less than 1 h" if wait < 3600 else f"in {_span(wait)}")
+    lines.append("next due  " + due)
+    if not st["on"]:
+        lines.append("stale     no (training is off)")
+    elif st["replaced"]:
+        lines.append(f"stale     unknown ({REPLACED})")
+    elif st["stale"]:
+        lines.append("stale     YES: no finished run within twice the interval (run: trio train)")
+    else:
+        lines.append("stale     no")
+    return lines, 0 if st["on"] and not (st["stale"] or st["replaced"]) else 1
+
+
+def doctor_line(root=None, now=None):
+    """The one training line of `trio doctor`. root=None (not in a repo) looks across all repos."""
+    now = time.time() if now is None else now
+    st = train_status(root, now)
+    if not st["on"]:
+        return "off (enable: trio setup --train)"
+    if st["replaced"]:
+        return f"unknown: {REPLACED}"
+    if root is None and st["last"] is None:
+        return "on, no finished run yet (runs start with a trio session in a git repo)"
+    if st["last"] is None:
+        return "STALE: no finished run yet for this repo"
+    age = now - st["last"]
+    if st["stale"]:
+        days = int(age // 86400)
+        ago = _span(age) if days < 1 else f"{days} day{'' if days == 1 else 's'}"
+        return f"STALE: last run {ago} ago"
+    return f"ok, last run {int(max(0.0, age) // 3600)} h ago"
+
+
+def start_notice(root, now=None):
+    """The line a new session shows for this repo, or None. "stale" is said every time; "off" and "replaced by
+    TRIO_ON_START" are the user's own choices, so each is said at most once a day per machine."""
+    now = time.time() if now is None else now
+    st = train_status(root, now)
+    if st["stale"]:
+        age = "no finished run yet" if st["last"] is None else f"last run {_span(now - st['last'])} ago"
+        return f"training: STALE, {age} (run: trio train; details: trio train --status)"
+    if not st["on"]:
+        reason, line = "off", f"training: background training is off (enable: {ENABLE_HINT})"
+    elif st["replaced"]:
+        reason, line = "replaced", f"training: {REPLACED}"
+    else:
+        return None
+    seen = f"{time.strftime('%Y-%m-%d', time.localtime(now))} {reason}"
+    path = notice_path()
+    try:
+        if seen in tc.read_text(path).splitlines():
+            return None
+        old = [x for x in tc.read_text(path).splitlines() if x.startswith(seen[:10])]
+    except OSError:
+        old = []
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tc.write_text(path, "\n".join(old + [seen]) + "\n")     # before showing it: if this cannot be saved, stay quiet
+    return line
+
+
 # ---------- main ----------------------------------------------------------------------------------
 
 def build_parser():
@@ -519,6 +698,7 @@ def build_parser():
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--auto", action="store_true")
     ap.add_argument("--auto-check", action="store_true")
+    ap.add_argument("--status", action="store_true")
     return ap
 
 
@@ -529,6 +709,10 @@ def main(argv=None):
         print(__doc__)
         return 0
     root = tc.project_root()
+    if args.status:
+        lines, code = status_text(root)
+        print("\n".join(lines))
+        return code
     if args.auto_check:
         why = auto_ready(root)
         if why:
@@ -641,6 +825,12 @@ def do_train(root, args, auto=False):
     if summary["overall"] is None:
         note("trio train: no teacher produced a usable grade")
         return 1
+    if not args.dry_run and not replay_of and not summary.get("merge_failed"):      # only a run that can save lessons counts as "last run"
+        try:
+            success_path(root).parent.mkdir(parents=True, exist_ok=True)
+            tc.write_text(success_path(root), str(time.time()))
+        except OSError as e:
+            note(f"trio train: could not record the run ({e})")
     return 0
 
 

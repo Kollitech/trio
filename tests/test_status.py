@@ -30,7 +30,7 @@ FULL = {"context_window": {"context_window_size": 200000, "used_percentage": 42,
         "cost": {"total_cost_usd": 0.314}, "rate_limits": {"five_hour": {"used_percentage": 12}, "seven_day": {"used_percentage": 40}}}
 
 
-class StatuslineTests(unittest.TestCase):
+class StatuslineTests(IsolatedCase):     # the status row saves quota figures: never in the real data home
     def test_full_payload_plain(self):
         out = statusline(FULL, {"NO_COLOR": "1"})
         self.assertEqual(out, "Ctx:42% 84k/200k | Sonnet | my-repo | $0.31 | 5h:12% 7d:40% | main")

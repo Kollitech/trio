@@ -20,6 +20,7 @@ from pathlib import Path
 
 import trio_common as tc
 import trio_status
+import trio_train
 
 STD_REPO_DIRS = ("~/Documents/GitHub", "~/code", "~/src", "~/Developer")
 
@@ -59,6 +60,16 @@ def report(d, out=sys.stdout):
     else:
         print(f"  ok       local model endpoint {tc.local_url()}: {', '.join(models) or '(no models pulled)'}", file=out)
     return ok_cloud
+
+
+def training_line():
+    """For `trio doctor`. Never changes anything and never fails the doctor."""
+    try:
+        cwd = tc.getcwd()
+        root = tc.project_root(cwd) if tc.is_git_repo(cwd) else None
+        return trio_train.doctor_line(root)
+    except Exception:
+        return "status not available"
 
 
 def is_ok(d):
@@ -148,6 +159,7 @@ def main(argv=None):
     print("trio doctor" if check else "trio setup")
     ok_cloud = report(d)
     if check:
+        print(f"  training  {training_line()}")
         good = is_ok(d)
         host = "Windows Terminal (wt)" if tc.is_windows() else "tmux"
         print(f"\nok: at least one cloud CLI and {host} are usable" if good else

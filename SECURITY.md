@@ -37,7 +37,9 @@ Covered:
 - Today `team` never gives Antigravity a build, so trio's commands only run it read-only. A run that may edit is
   limited anyway: it cannot write `.git`, `.agents`, `.agent`, `_agents` or `_agent` at the top of the project. Deeper
   down there is no rule for this: trio compares those folders (and git's hooks and config) before and after, and
-  reports the run as failed, naming the files. It does not delete them.
+  reports the run as failed, naming the files. It does not delete them. The check is not complete: other files
+  inside a nested `.git` that redirect git (such as `commondir`) are not compared, so review what an editing run
+  changed before running git in a nested repository.
 
 Not covered:
 - **Web search and helper agents** have no permission rule that refuses them. Text given to `agy`, or read by it, can

@@ -19,7 +19,8 @@ Antigravity (`agy`) background runs (`gask`, `team`, the MCP tools, `trio train`
 - File reading is off when the project is your home folder or above it, or holds or is inside a folder where keys
   are kept. `~/.gemini` is denied.
 - A run that may edit cannot write `.git` or the `.agents` folders at the top of the project, and is reported as
-  failed if it leaves new or changed hooks or git settings anywhere in it.
+  failed if it leaves new or changed `.agents` hooks, git hooks or git config deeper in it. That check does not see
+  every git file that can redirect git (a nested `.git/commondir`, for one).
 
 ## 0.3.0 — 23 December 2026
 

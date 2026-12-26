@@ -10,6 +10,18 @@
 - With `TRIO_ON_START` set, these say the state is unknown unless trio itself finished a run recently.
 - A training run now records that it finished, so a failed run no longer looks like the last run.
 
+### Security
+Antigravity (`agy`) background runs (`gask`, `team`, the MCP tools, `trio train`). The interactive pane is unchanged.
+- A project's `.agents` hooks no longer run. `agy` ran them whatever it was allowed to do, so it now starts in a new
+  empty folder and is given the project by path. It also no longer loads the project's `AGENTS.md` by itself.
+- Files outside the project are refused, also when the path is spelled in another letter case or reached through a
+  link. Before, they could be read.
+- File reading is off when the project is your home folder or above it, or holds or is inside a folder where keys
+  are kept. `~/.gemini` is denied.
+- A run that may edit cannot write `.git` or the `.agents` folders at the top of the project, and is reported as
+  failed if it leaves new or changed `.agents` hooks, git hooks or git config deeper in it. That check does not see
+  every git file that can redirect git (a nested `.git/commondir`, for one).
+
 ## 0.3.0 — 23 December 2026
 
 ### Added

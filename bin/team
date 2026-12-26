@@ -254,9 +254,14 @@ def _run_agent_inner(agent, prompt, cwd, edit=False, label=""):
         with Ticker(label):
             return trio_common.custom_oneshot(agent, prompt, cwd, timeout)
     if agent == "gemini" and trio_common is not None and trio_common.gemini_program() == "agy":
-        cmd, text = trio_common.agy_call(prompt, cwd, edit)
-        out, err = _run(cmd, cwd, text, timeout, label)
-        return out, err or ("" if out else trio_common.AGY_NO_ANSWER)
+        with Ticker(label):
+            out, err, rc = trio_common.agy_run(prompt, cwd, edit, timeout=timeout)
+        if rc is None:
+            return "", err
+        out = out.strip()
+        if rc != 0 and not out:
+            return "", err.strip()[-600:] or f"exit {rc}"
+        return out, ""
     if agent == "gemini":
         mode = "auto_edit" if edit else "plan"
         cmd = ["gemini", "--approval-mode", mode, "--skip-trust", "-o", "text", "-p",

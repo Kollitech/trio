@@ -13,6 +13,30 @@ import sys
 import trio_common as tc
 
 
+def run_agy(prompt, live):
+    rc = 1
+    try:
+        model = os.environ.get("GASK_MODEL")
+        out, err, rc = tc.agy_run(prompt, None, model=tc.checked_model(model, "GASK_MODEL") if model else None)
+        rc = 1 if rc is None else tc.exit_code(rc)
+        for text, stream in ((out, sys.stdout), (err, sys.stderr)):
+            if not text:
+                continue
+            if rc and stream is sys.stderr and not text.endswith("\n"):
+                text += "\n"
+            data = text.encode("utf-8", "replace")
+            stream.flush()
+            stream.buffer.write(data)
+            stream.buffer.flush()
+            if live:
+                with open(live, "ab") as fh:
+                    fh.write(data)
+        return rc
+    finally:
+        if live:
+            tc.live_end("gemini", rc)
+
+
 def main(argv):
     tc.apply_config()              # settings file (KEY=value lines read as data; an environment variable wins)
     if not argv or argv[0] in ("-h", "--help"):
@@ -40,11 +64,9 @@ def main(argv):
     piped = tc.read_stdin_all("gask")
     if piped.strip():
         piped = tc.fence(piped)
-    if agy:                        # Antigravity: everything on stdin, and trio sets its read-only limits (tc.agy_call)
-        model = os.environ.get("GASK_MODEL")
-        args, text = tc.agy_call(prompt + ("\n\n" + piped if piped else ""), None, model=tc.checked_model(model, "GASK_MODEL") if model else None)
-        data = text.encode("utf-8", "surrogateescape")
-    elif tc.is_batch(exe):
+    if agy:                        # Antigravity: tc.agy_run owns the whole read-only run
+        return run_agy(prompt + ("\n\n" + piped if piped else ""), live)
+    if tc.is_batch(exe):
         # gemini is a .cmd shim: cmd.exe would parse the question, so it travels on stdin with the piped data
         args += ["-p", tc.STDIN_PROMPT]
         data = ((prompt + "\n\n" + piped) if piped else prompt + "\n").encode("utf-8", "surrogateescape")

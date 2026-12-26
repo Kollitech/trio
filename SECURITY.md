@@ -42,9 +42,9 @@ Covered:
 Not covered:
 - **Web search and helper agents** have no permission rule that refuses them. Text given to `agy`, or read by it, can
   end up in a search query.
-- **Your own global `agy` settings still apply.** Folders you have allowed there can be read (and written) in trio's
-  runs too. A broad one, such as your home folder, also weakens trio's denies, because `agy` can be passed by
-  spelling a denied folder below an allowed one in another letter case.
+- **Your own global `agy` settings still apply.** Folders you have allowed there can be read (and, in an editing run,
+  written) in trio's runs too. A broad one, such as your home folder, also weakens trio's denies, because a deny for a
+  folder below an allowed one can be bypassed by changing its letter case.
 - Other files that run later but are not listed above (a `Makefile`, `package.json` scripts, another tool's settings)
   can be changed by an editing run. Review the changes.
 - **The interactive Gemini pane** is `agy` as you run it yourself: it starts in your project and runs its hooks.

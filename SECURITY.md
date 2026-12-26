@@ -21,3 +21,31 @@ prompts to them. Problems in those CLIs belong to their own projects. In scope h
 command or reading a file you did not ask for, text from a prompt or a repo reaching a shell or a
 command line, the MCP server (`trio-mcp`) reaching folders outside its allowed roots, and secrets
 leaking into training lessons or logs.
+
+## Antigravity (`agy`) background runs
+
+These are the limits trio puts on `agy` when it runs it for you (`gask`, `team`, the MCP tools, `trio train`). They
+are `agy`'s own permission rules, not a sandbox, and were checked with agy 1.5.22 on macOS.
+
+Covered:
+- It starts in a new, empty temporary folder, so hooks, plugins and `AGENTS.md` in your project are not loaded. trio
+  refuses to start it if that temporary folder is inside a git work tree.
+- It reads the project folder; other files are refused, apart from what your own settings allow (below). Commands,
+  MCP tools, URL fetches and writes (unless the run is an editing one) are refused.
+- No file is read or written when the project is your home folder or above it, or holds or is inside `~/.ssh`,
+  `~/.aws`, `~/.gnupg`, `~/.config/gh` or `~/.gemini`. Start trio from a project folder to let it read files.
+- Today `team` never gives Antigravity a build, so trio's commands only run it read-only. A run that may edit is
+  limited anyway: it cannot write `.git`, `.agents`, `.agent`, `_agents` or `_agent` at the top of the project. Deeper
+  down there is no rule for this: trio compares those folders (and git's hooks and config) before and after, and
+  reports the run as failed, naming the files. It does not delete them.
+
+Not covered:
+- **Web search and helper agents** have no permission rule that refuses them. Text given to `agy`, or read by it, can
+  end up in a search query.
+- **Your own global `agy` settings still apply.** Folders you have allowed there can be read (and written) in trio's
+  runs too. A broad one, such as your home folder, also weakens trio's denies, because `agy` can be passed by
+  spelling a denied folder below an allowed one in another letter case.
+- Other files that run later but are not listed above (a `Makefile`, `package.json` scripts, another tool's settings)
+  can be changed by an editing run. Review the changes.
+- **The interactive Gemini pane** is `agy` as you run it yourself: it starts in your project and runs its hooks.
+  Do not open a session with `agy` in a repository you do not trust.

@@ -1661,6 +1661,86 @@ def _agy_command(prompt, folder, edit=False, model=None):
     return argv, note + prompt
 
 
+def _runs_later(parts):
+    """Is this path (its components below the folder) one that a later agy or git run would execute: anything in a
+    hook folder, or git's hooks and config (also a submodule's or worktree's, and a .git that is a file or link)."""
+    low = [p.casefold() for p in parts]
+    if any(p in AGY_HOOK_DIRS for p in low):
+        return True
+    if ".git" not in low:
+        return False
+    rest = low[low.index(".git") + 1:]
+    return not rest or "hooks" in rest or rest[-1].startswith("config")
+
+
+def _content_mark(path):
+    """What a file holds, so that a change shows whatever its dates say. Only ordinary files are opened."""
+    try:
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return ("other", stat.S_IFMT(st.st_mode))
+        digest = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                digest.update(chunk)
+        return ("file", stat.S_IMODE(st.st_mode), digest.hexdigest())
+    except OSError:
+        return ("unreadable",)
+
+
+def _snapshot(folder):
+    """{path below folder: mark} for everything _runs_later, at any depth. A link with such a name is followed, since
+    writing to what it points at changes what would run."""
+    found, followed = {}, set()
+    todo = [(folder, ())]
+    while todo:
+        where, above = todo.pop()
+        try:
+            entries = list(os.scandir(where))
+        except OSError:
+            continue
+        for entry in entries:
+            parts = above + (entry.name,)
+            flagged = _runs_later(parts)
+            in_git = ".git" in [p.casefold() for p in above]
+            name = "/".join(parts)
+            if entry.is_symlink():
+                if not flagged:
+                    continue
+                target = os.path.realpath(entry.path)
+                try:
+                    link = os.readlink(entry.path)
+                except OSError:
+                    link = ""
+                if not os.path.isdir(target):
+                    found[name] = ("link", link, _content_mark(target))
+                    continue
+                found[name] = ("link", link)
+                if (parts, target) not in followed and len(parts) < 40:      # a link loop ends here
+                    followed.add((parts, target))
+                    todo.append((target, parts))
+            elif entry.is_dir(follow_symlinks=False):
+                if flagged and parts[-1].casefold() != ".git":
+                    found[name] = ("dir",)
+                if not (in_git and entry.name.casefold() in ("objects", "logs", "refs")):
+                    todo.append((entry.path, parts))
+            elif flagged:
+                found[name] = _content_mark(entry.path)
+    return found
+
+
+def _planted(before, folder):
+    after = _snapshot(folder)
+    new = sorted(n for n, mark in after.items() if before.get(n) != mark)
+    return [n for n in new if not any(x.startswith(n + "/") for x in new)]      # name the file, not its new folders too
+
+
+def _planted_message(names, folder):
+    shown = ", ".join(repr(n)[1:-1] for n in names[:20]) + (" and %d more" % (len(names) - 20) if len(names) > 20 else "")
+    return ("%s: new or changed by this Antigravity run, and may run later. The run is reported as failed; nothing was "
+            "deleted. Check these before using agy or git in %s" % (shown, folder))
+
+
 def _check_scratch(scratch, folder):
     """Refuse to start Antigravity from a temporary folder that is in a git work tree (it would run that tree's hooks)
     or in the project (unless the project is the home folder or above, where the temporary folder may well be)."""
@@ -1686,9 +1766,21 @@ def agy_run(prompt, cwd=None, edit=False, model=None, timeout=None):
             raise UserError("not starting Antigravity: the folder's path is too long for its permission rules to fit "
                             "on a Windows command line")
         text = text.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
-        # git variables could point it at a work tree (and its hooks) from anywhere
-        out, err, rc = run_command(argv, text, base, timeout, extra_env={"PWD": base},
-                                   drop_env=("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "OLDPWD"), stop_on_interrupt=True)
+        before = _snapshot(folder) if edit and not _agy_reading_off(folder) else None
+        done = False
+        try:
+            # git variables could point it at a work tree (and its hooks) from anywhere
+            out, err, rc = run_command(argv, text, base, timeout, extra_env={"PWD": base},
+                                       drop_env=("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "OLDPWD"),
+                                       stop_on_interrupt=True)
+            done = True
+        finally:                 # also after a timeout, a failure or Ctrl-C
+            if before is not None:
+                names = _planted(before, folder)
+                if names and done:
+                    raise UserError(_planted_message(names, folder))
+                if names:        # already on the way out with another error: still say it
+                    sys.stderr.write("trio: %s\n" % _planted_message(names, folder))
     finally:
         shutil.rmtree(base, ignore_errors=True)
     if rc == 0 and not out.strip():

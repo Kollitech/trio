@@ -44,6 +44,7 @@ TRIO_TRAIN_EVERY_HOURS, TRIO_LESSONS_MAX_BYTES.
 """
 import argparse
 import json
+import math
 import os
 import random
 import re
@@ -432,16 +433,33 @@ def auto_enabled():
 
 
 def interval_seconds():
-    return max(0.0, tc.env_float("TRIO_TRAIN_EVERY_HOURS", 20.0)) * 3600
+    hours = tc.env_float("TRIO_TRAIN_EVERY_HOURS", 20.0)
+    if not math.isfinite(hours * 2 * 3600):       # nan, inf, or too big to work with: the default
+        hours = 20.0
+    return max(0.0, hours) * 3600
 
 
 def auto_due(root, now=None):
     now = time.time() if now is None else now
+    last = _read_time(stamp_path(root), now)
+    return last is None or now - last >= interval_seconds()
+
+
+CLOCK_SLACK = 300      # seconds a recorded time may be ahead of the clock
+
+
+def _usable_time(t, now):
+    """A recorded time that can be believed: a finite number, not negative and not in the future."""
+    return math.isfinite(t) and 0 <= t <= now + CLOCK_SLACK
+
+
+def _read_time(path, now):
+    """The time a stamp file holds, or None when it is missing or cannot be believed."""
     try:
-        last = float(tc.read_text(stamp_path(root)).strip())
+        t = float(tc.read_text(path).strip())
     except (OSError, ValueError):
-        return True
-    return now - last >= interval_seconds()
+        return None
+    return t if _usable_time(t, now) else None
 
 
 def _pid_alive_windows(pid):
@@ -531,7 +549,7 @@ def auto_ready(root):
 ENABLE_HINT = "trio setup --train"
 
 
-def _logged_success(pattern):
+def _logged_success(pattern, now):
     """Time of the newest run log that records a finished, lesson-saving run, or None. For runs made before
     success stamps existed."""
     d = runs_dir()
@@ -544,31 +562,24 @@ def _logged_success(pattern):
             if start.get("dry_run") or start.get("replay"):
                 continue
             if any(r.get("type") == "summary" and r.get("overall") is not None for r in recs):
-                return path.stat().st_mtime
+                t = path.stat().st_mtime
+                if _usable_time(t, now):
+                    return t
         except (OSError, AttributeError):
             continue
     return None
 
 
-def _read_time(path):
-    try:
-        return float(tc.read_text(path).strip())
-    except (OSError, ValueError):
-        return None
-
-
-def last_success(root=None):
+def last_success(root=None, now=None):
     """Time of the last finished run for this repo (root=None: for any repo on this machine), or None."""
+    now = time.time() if now is None else now
     if root is not None:
-        t = _read_time(success_path(root))
-        return t if t is not None else _logged_success(f"*-{tc.project_slug(root)}.jsonl")
+        t = _read_time(success_path(root), now)
+        return t if t is not None else _logged_success(f"*-{tc.project_slug(root)}.jsonl", now)
     d = train_dir() / "success"
-    times = [_read_time(p) for p in d.iterdir()] if d.is_dir() else []
+    times = [_read_time(p, now) for p in d.iterdir()] if d.is_dir() else []
     times = [t for t in times if t is not None]
-    return max(times) if times else _logged_success("*.jsonl")
-
-
-REPLACED = "trio's own runs are replaced by TRIO_ON_START; trio cannot see whether that script trains"
+    return max(times) if times else _logged_success("*.jsonl", now)
 
 
 def train_status(root=None, now=None):
@@ -577,7 +588,7 @@ def train_status(root=None, now=None):
     (not on native Windows, where that script does not run)."""
     now = time.time() if now is None else now
     on = auto_enabled()
-    last = last_success(root)
+    last = last_success(root, now)
     # an interval of 0 means "every session", not "stale the second after a run"
     limit = 2 * (interval_seconds() or 20 * 3600.0)
     old = on and (last is None or now - last > limit)
@@ -599,7 +610,7 @@ def status_text(root, now=None):
     lines = [f"repo      {Path(root).name}"]
     lines.append("training  on" if st["on"] else f"training  off (enable: {ENABLE_HINT})")
     lines.append("last run  " + ("none finished yet" if st["last"] is None else f"{_span(now - st['last'])} ago"))
-    stamp = _read_time(stamp_path(root))
+    stamp = _read_time(stamp_path(root), now)
     if not st["on"]:
         due = "not scheduled while training is off"
     elif tc.is_windows():

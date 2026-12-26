@@ -446,6 +446,59 @@ class StatusTests(TrainBase):
         os.environ["TRIO_TRAIN_EVERY_HOURS"] = "0"          # "every session" is not "stale at once"
         self.assertEqual(self.status()[1], 0)
 
+    BAD_TIMES = (str(NOW + 400 * 86400), "inf", "-inf", "nan", "1e400", "-1e300")
+
+    def test_a_time_that_cannot_be_right_is_never_fresh(self):
+        self.consent()
+        for bad in self.BAD_TIMES:
+            for p in (tt.success_path(self.root), tt.stamp_path(self.root)):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(bad)
+            text, code = self.status()
+            self.assertEqual(code, 1, (bad, text))
+            self.assertIn("none finished yet", text, bad)
+            self.assertTrue(tt.doctor_line(self.root, now=self.NOW).startswith("STALE"), bad)
+            self.assertTrue(tt.doctor_line(None, now=self.NOW).startswith("on, no finished run"), bad)
+            self.assertIn("STALE", tt.start_notice(self.root, now=self.NOW), bad)
+            self.assertTrue(tt.auto_due(self.root, now=self.NOW), bad)      # else nothing would ever run again
+
+    def test_a_clock_a_little_ahead_is_accepted(self):
+        self.consent()
+        self.put(tt.success_path(self.root), -0.05)
+        self.assertEqual(self.status()[1], 0)
+
+    def test_a_run_log_dated_in_the_future_does_not_count(self):
+        self.consent()
+        tt.runs_dir().mkdir(parents=True)
+        log = tt.runs_dir() / f"2027-{tc.project_slug(self.root)}.jsonl"
+        log.write_text('{"type": "start"}\n{"type": "summary", "overall": 7}\n')
+        os.utime(log, (self.NOW - self.HOUR, self.NOW - self.HOUR))
+        self.assertEqual(self.status()[1], 0)
+        os.utime(log, (self.NOW + 400 * 86400, self.NOW + 400 * 86400))
+        self.assertEqual(self.status()[1], 1)
+
+    def test_an_interval_that_is_not_a_usable_number_means_the_default(self):
+        self.consent()
+        self.put(tt.success_path(self.root), 25 * 24)
+        self.put(tt.stamp_path(self.root), 21)
+        for bad in ("inf", "-inf", "nan", "1e400", "1e308"):
+            os.environ["TRIO_TRAIN_EVERY_HOURS"] = bad
+            self.assertEqual(tt.interval_seconds(), 20 * 3600, bad)
+            text, code = self.status()
+            self.assertEqual(code, 1, (bad, text))
+            self.assertTrue(tt.auto_due(self.root, now=self.NOW), bad)
+            r = self.train("--status")
+            self.assertEqual((r.returncode, "Traceback" in r.stderr), (1, False), (bad, r.stderr))
+
+    def test_status_command_survives_bad_stamps(self):
+        self.consent()
+        for bad in self.BAD_TIMES[1:]:
+            for p in (tt.success_path(self.root), tt.stamp_path(self.root)):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(bad)
+            r = self.train("--status")
+            self.assertEqual((r.returncode, r.stderr), (1, ""), bad)
+
     def test_on_but_never_finished_is_stale(self):
         self.consent()
         self.put(tt.stamp_path(self.root), 1)               # tried, did not finish

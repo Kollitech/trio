@@ -83,6 +83,31 @@ class SetupTests(IsolatedCase):
         self.assertEqual(self.cfg_text(), before)
         self.assertIn("config unchanged", r.stdout)
 
+    def test_doctor_shows_one_training_line(self):
+        import time
+        import trio_train as tt
+        repo = self.git_repo()
+        self.add_pane_host()
+
+        def line(cwd):
+            r = self.run_script("trio-setup", "--check", cwd=cwd, stdin="")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)       # training never changes doctor's verdict
+            got = [x for x in r.stdout.splitlines() if x.startswith("  training  ")]
+            self.assertEqual(len(got), 1, r.stdout)
+            return got[0][len("  training  "):]
+
+        self.assertEqual(line(repo), "off (enable: trio setup --train)")
+        self.assertFalse(tt.off_notice_path().exists())
+        (self.cfg / "trio").mkdir(exist_ok=True)
+        (self.cfg / "trio" / "config").write_text("TRIO_TRAIN=1\n")
+        stamp = tt.success_path(tc.project_root(repo))
+        stamp.parent.mkdir(parents=True)
+        stamp.write_text(str(time.time() - 3 * 3600 - 60))
+        self.assertEqual(line(repo), "ok, last run 3 h ago")
+        stamp.write_text(str(time.time() - 9 * 86400 - 60))
+        self.assertEqual(line(repo), "STALE: last run 9 days ago")
+        self.assertEqual(line(self.tmp), "STALE: last run 9 days ago")      # outside a repo: newest anywhere
+
     def test_doctor_exit_codes_and_read_only(self):
         r = self.run_script("trio-setup", "--check", stdin="")
         self.assertEqual(r.returncode, 1)                  # stubs exist but there is no tmux (no wt on Windows)

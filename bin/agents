@@ -80,6 +80,7 @@ IN THE TEAM STRIP (bottom pane)
   cask "question" < file    one-shot answer from Codex
   lask "question" < file    one-shot answer from the local model (free) · lask -i to chat
   trio train                the cloud agents coach the local model on this repo (lessons, not weights)
+  trio train --status       is that training on, when did it last finish here, and is it stale
   trio quota                how much of each subscription is used; team leads with the one that has room
   team --in-pane "task"     the lead works in its own pane, where you can watch (TRIO_TEAM_IN_PANE=1 = always)
 
@@ -860,7 +861,23 @@ def welcome():
     out('  team "task"          hand one task to the team          trio help   every command')
     if others:
         out("  %d other session(s) running:  trio resume  to switch  ·  trio close  to end one" % others)
+    if plain != "1":
+        training_notice(directory)
     return 0
+
+
+def training_notice(directory):
+    """One line when background training is off or stale for this repo. It reads local files only, and no
+    problem here may get in the way of a session."""
+    try:
+        if not is_git_work_tree(directory):
+            return
+        import trio_train
+        line = trio_train.start_notice(tc.project_root(directory))
+        if line:
+            out("  " + line)
+    except Exception:
+        pass
 
 
 ADD_USAGE = ('usage: trio add <name> "<pane command>" [--ask "<headless command>"] [--color <colour>]\n'

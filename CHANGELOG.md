@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- `trio train --status`: is background training on, when it last finished for this repo, when it is next due, and
+  whether it is stale.
+- A new session in a git repo says in one line when background training is off (at most once a day) or stale.
+- `trio doctor` shows one training line.
+- A training run now records that it finished, so a failed run no longer looks like the last run.
+
 ## 0.3.0 — 23 December 2026
 
 ### Added

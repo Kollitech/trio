@@ -533,7 +533,7 @@ class StatusTests(TrainBase):
         os.environ["TRIO_ON_START"] = "my-script"
         text, code = self.status()
         self.assertEqual(code, 1, text)
-        self.assertIn("stale     unknown (TRIO_ON_START", text)
+        self.assertIn("stale     unknown (trio cannot see training that a TRIO_ON_START command runs)", text)
         line = tt.start_notice(self.root, now=self.NOW + 1)     # an "off" line that day does not hide this one
         self.assertEqual(line, "training: trio cannot see training that a TRIO_ON_START command runs")
         self.assertNotIn("STALE", line)

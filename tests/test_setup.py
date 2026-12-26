@@ -97,7 +97,7 @@ class SetupTests(IsolatedCase):
             return got[0][len("  training  "):]
 
         self.assertEqual(line(repo), "off (enable: trio setup --train)")
-        self.assertFalse(tt.off_notice_path().exists())
+        self.assertFalse(tt.notice_path().exists())
         (self.cfg / "trio").mkdir(exist_ok=True)
         (self.cfg / "trio" / "config").write_text("TRIO_TRAIN=1\n")
         stamp = tt.success_path(tc.project_root(repo))

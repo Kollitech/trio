@@ -535,7 +535,7 @@ class StatusTests(TrainBase):
         self.assertEqual(code, 1, text)
         self.assertIn("stale     unknown (TRIO_ON_START", text)
         line = tt.start_notice(self.root, now=self.NOW + 1)     # an "off" line that day does not hide this one
-        self.assertIn("TRIO_ON_START", line)
+        self.assertEqual(line, "training: trio cannot see training that a TRIO_ON_START command runs")
         self.assertNotIn("STALE", line)
         self.assertIsNone(tt.start_notice(self.root, now=self.NOW + 2))
         self.assertTrue(tt.doctor_line(self.root, now=self.NOW).startswith("unknown: "))

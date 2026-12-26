@@ -585,6 +585,9 @@ def last_success(root=None, now=None):
     return max(times) if times else _logged_success("*.jsonl", now)
 
 
+REPLACED = "trio cannot see training that a TRIO_ON_START command runs"
+
+
 def train_status(root=None, now=None):
     """{"on", "last" (time or None), "stale", "replaced"}. Stale = on, and no finished run within 2 x the
     interval. Replaced = the same, but TRIO_ON_START runs instead of trio's own training, so trio cannot tell
@@ -628,7 +631,7 @@ def status_text(root, now=None):
     if not st["on"]:
         lines.append("stale     no (training is off)")
     elif st["replaced"]:
-        lines.append("stale     unknown (TRIO_ON_START replaces the built-in run)")
+        lines.append(f"stale     unknown ({REPLACED})")
     elif st["stale"]:
         lines.append("stale     YES: no finished run within twice the interval (run: trio train)")
     else:

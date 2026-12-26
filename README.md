@@ -398,7 +398,8 @@ one-line notice about what is sent.
 background training is off (at most once a day) or stale (every time). Stale means training is on but no run
 has finished for this repo within twice `TRIO_TRAIN_EVERY_HOURS`; a run that failed (including one whose lessons
 could not be merged), `--dry-run` and `--replay` do not count. `trio doctor` shows one training line, and `trio train --status` shows the details.
-If you set `TRIO_ON_START`, your script runs instead of the built-in training and trio cannot see what it does:
+If you set `TRIO_ON_START`, your command runs instead of the built-in training, and trio cannot see training
+that it runs:
 unless trio itself finished a run recently, all three say the state is unknown rather than stale.
 None of these turns training on or sends anything anywhere. On native Windows there are no automatic runs, so
 with training enabled a repo shows as stale until you run `trio train` yourself.

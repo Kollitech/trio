@@ -5,6 +5,7 @@ and from the install directory alike.
 """
 import fnmatch
 import hashlib
+import itertools
 import json
 import os
 import queue
@@ -1347,12 +1348,14 @@ def _kill_group(p):
         pass
 
 
-def run_command(cmd, stdin_text, cwd, timeout, extra_env=None):
+def run_command(cmd, stdin_text, cwd, timeout, extra_env=None, drop_env=(), stop_on_interrupt=False):
     """Run cmd in its own process group; kill that group on timeout. Returns (stdout, stderr, rc|None).
     On Windows: its own console process group, the whole tree is stopped with taskkill on timeout, text is
-    UTF-8 and travels as bytes (no newline translation)."""
+    UTF-8 and travels as bytes (no newline translation). stop_on_interrupt: Ctrl-C ends the child on POSIX too."""
     e = dict(os.environ)
     e.update(extra_env or {})
+    for k in drop_env:
+        e.pop(k, None)
     win = is_windows()
     cmd = launch_argv(cmd)               # raises UserError for an unsafe .cmd argument
     job = _Job() if win else None
@@ -1403,8 +1406,9 @@ def run_command(cmd, stdin_text, cwd, timeout, extra_env=None):
     except BrokenPipeError:
         out, err = "", "child closed its input early"
     except KeyboardInterrupt:
-        if win:
+        if win or stop_on_interrupt:
             stop_all()
+        if job is not None:
             job.close()
         raise
     if not win:
@@ -1449,12 +1453,10 @@ def _oneshot_inner(agent, prompt, cwd, timeout):
     try:
         if agent == "gemini":
             if gemini_program() == "agy":
-                cmd, prompt = agy_call(prompt, cwd)
+                out, err, rc = agy_run(prompt, cwd, timeout=timeout)
             else:
                 cmd = ["gemini", "--approval-mode", "plan", "--skip-trust", "-o", "text", "-p", STDIN_PROMPT]
-            out, err, rc = run_command(cmd, prompt, cwd, timeout)
-            if rc == 0 and not out.strip() and cmd[0] == "agy":
-                return "", AGY_NO_ANSWER
+                out, err, rc = run_command(cmd, prompt, cwd, timeout)
         elif agent == "grok":
             fd, tmp = tempfile.mkstemp(prefix="trio_", suffix=".txt")
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
@@ -1554,7 +1556,12 @@ def which_agent(agent, path=None):
     return which(agent_program(agent)) if path is None else which(agent_program(agent), path=path)
 
 
-AGY_NO_ANSWER = "Antigravity gave no answer (usually: it asked for something trio does not allow, such as running a command)"
+AGY_NO_ANSWER = ("Antigravity gave no answer (usually: it asked for something trio does not allow, such as running a command "
+                 "or reading a file outside the project folder)")
+# where keys usually are, below the home folder (.gemini holds Antigravity's own sign-in)
+AGY_KEY_DIRS = (".ssh", ".aws", ".gnupg", os.path.join(".config", "gh"), ".gemini", os.path.join(".gemini", "antigravity-cli"))
+# Antigravity runs the hooks in these folders of the folder it is started in, whatever permission rules it is given
+AGY_HOOK_DIRS = (".agents", ".agent", "_agents", "_agent")
 
 
 def _file_list(folder, cap=300, cap_bytes=12000):
@@ -1572,32 +1579,121 @@ def _file_list(folder, cap=300, cap_bytes=12000):
     return text + ("\n... and %d more" % (len(names) - cap) if len(names) > cap else "")
 
 
-def agy_call(prompt, cwd=None, edit=False, model=None):
-    """-> (argv, stdin text) for one unattended Antigravity run.
-    Its own default there may edit files and run commands, so every run carries its limits: it can read this folder
-    (with `edit`, also write in it); commands, other tools and the browser are refused. In its rules a deny beats an allow,
-    so the person's own settings cannot switch those back on; reads they have allowed elsewhere still work, except in the
-    usual places for keys. It lists folders with a shell command, which is
-    refused too, so the file names are given to it. The prompt goes on stdin: with -p it would ignore piped data."""
-    folder = os.path.realpath(str(cwd) if cwd else os.getcwd())
-    allow, deny = ["read_file(%s)" % folder], ["command(*)", "mcp(*)", "execute_url(*)", "download_url(*)"]
-    home = os.path.realpath(str(home_dir()))
-    for d in (".ssh", ".aws", ".gnupg", os.path.join(".config", "gh"), os.path.join(".gemini", "antigravity-cli")):
+def _parents(path):
+    """path and every folder above it, up to the root or drive."""
+    while True:
+        yield path
+        up = os.path.dirname(path)
+        if up == path:
+            return
+        path = up
+
+
+def _holds(folder, target):
+    """Is `target` the folder itself or somewhere below it? Deliberately generous: letter case is ignored, links are
+    looked at both as written and resolved, and the file system is asked whether two names are the same folder."""
+    want = os.path.normpath(folder).casefold()
+    for t in {os.path.abspath(target), os.path.realpath(target)}:
+        for p in _parents(t):
+            if p.casefold() == want:
+                return True
+            try:
+                if os.path.samefile(p, folder):
+                    return True
+            except OSError:
+                pass
+    return False
+
+
+def _spellings(name):
+    return ["".join(c) for c in itertools.product(*[sorted({ch.lower(), ch.upper()}) for ch in name])]
+
+
+def _agy_reading_off(folder):
+    """True when the folder is, holds, or is inside a place where keys are kept (or is or holds the home folder).
+    Antigravity's deny rules for a folder below an allowed one can be passed by changing letter case, so there is no
+    partial protection: no file is read at all."""
+    home = str(home_dir())
+    keys = [os.path.join(home, d) for d in AGY_KEY_DIRS]
+    return _holds(folder, home) or any(_holds(folder, k) or _holds(k, folder) for k in keys)
+
+
+def _agy_command(prompt, folder, edit=False, model=None):
+    """-> (argv, stdin text) for one unattended Antigravity run over `folder` (a resolved path). Only agy_run uses it.
+    Its own default may read any file, edit files and run commands, so every run carries its limits. In its rules a
+    deny beats an allow, so the person's own settings cannot switch those back on; reads and writes they have allowed
+    elsewhere still work, except in the usual places for keys. With --mode accept-edits a file outside the allowed
+    folders is refused. Web search and helper agents have no rule that refuses them."""
+    home = str(home_dir())
+    deny = ["command(*)", "mcp(*)", "execute_url(*)", "download_url(*)"]
+    for d in AGY_KEY_DIRS:
         p = os.path.join(home, d)
-        if folder != p and not folder.startswith(p + os.sep):
-            deny.append("read_file(%s)" % p)
-    if edit:
-        allow.append("write_file(%s)" % folder)
+        for x in dict.fromkeys((os.path.join(os.path.realpath(home), d), os.path.realpath(p))):
+            deny.append("read_file(%s)" % x)
+    off = _agy_reading_off(folder)
+    allow = []
+    if off:
+        deny += ["read_file(*)", "write_file(*)"]
     else:
-        deny.append("write_file(*)")
-    argv = ["agy", "--disable-slash-commands"] + (["--mode", "accept-edits"] if edit else [])
-    argv += ["--settings", json.dumps({"permissions": {"allow": allow, "deny": deny}})]
+        allow.append("read_file(%s)" % folder)
+        if edit:
+            allow.append("write_file(%s)" % folder)
+            for name in (".git",) + AGY_HOOK_DIRS:
+                deny += ["write_file(%s)" % os.path.join(folder, s) for s in _spellings(name)]
+        else:
+            deny.append("write_file(*)")
+    argv = ["agy", "--disable-slash-commands", "--mode", "accept-edits",
+            "--settings", json.dumps({"permissions": {"allow": allow, "deny": deny}})]
     if model:
         argv += ["--model", model]
-    names = _file_list(folder)
-    note = ("Working folder: %s\nYou can read its files with your file tool. You cannot run commands, so do not try; the file "
-            "names are listed here. Name files by their plain path from this folder, never as links.\n" % folder) + (fence(names, "list of file names") + "\n\n" if names else "\n")
+    if off:
+        note = ("You cannot read or write any file in this run: trio switched that off because the project folder is, holds "
+                "or is inside your home folder or a folder where keys are kept. Do not try, and do not run commands. Answer "
+                "from the text given here. If files are needed, say so: start trio from a project folder to let Gemini "
+                "read files.\n\n")
+    else:
+        names = _file_list(folder)
+        note = ("Project folder: %s\nWherever the text below says the working folder, the current folder or the folder you "
+                "are started in, it means this project folder. You are not started inside it, so name every file by its "
+                "absolute path under it, never through a link. Read its files with your file tool. Do not try to read files "
+                "outside it: that ends the run with no answer. You cannot run commands, so do not try; the file names are "
+                "listed here, relative to the project folder.\n" % folder) + (fence(names, "list of file names") + "\n\n" if names else "\n")
     return argv, note + prompt
+
+
+def _check_scratch(scratch, folder):
+    """Refuse to start Antigravity from a temporary folder that is in a git work tree (it would run that tree's hooks)
+    or in the project (unless the project is the home folder or above, where the temporary folder may well be)."""
+    if any(os.path.lexists(os.path.join(p, ".git")) for p in _parents(scratch)):
+        raise UserError("not starting Antigravity: the temporary folder %s is inside a git work tree, whose hooks it "
+                        "would run. Point TMPDIR (TEMP on Windows) somewhere else." % scratch)
+    if _holds(folder, scratch) and not _holds(folder, str(home_dir())):
+        raise UserError("not starting Antigravity: the temporary folder %s is inside the project folder. Point TMPDIR "
+                        "(TEMP on Windows) somewhere else." % scratch)
+
+
+def agy_run(prompt, cwd=None, edit=False, model=None, timeout=None):
+    """One unattended Antigravity run over the folder `cwd`, from start to finish: -> (stdout, stderr, rc|None).
+    Every unattended use goes through here. agy runs the hooks of the folder it starts in, whatever its rules say, so
+    it starts in a new empty folder and is given the project by path. The prompt goes on stdin: with -p it would
+    ignore piped data. Raises UserError when the run is refused."""
+    folder = os.path.realpath(str(cwd) if cwd else getcwd())
+    base = os.path.realpath(tempfile.mkdtemp(prefix="trio-agy-"))
+    try:
+        _check_scratch(base, folder)
+        argv, text = _agy_command(prompt, folder, edit, model)
+        if is_windows() and len(subprocess.list2cmdline(argv)) > 32000:
+            raise UserError("not starting Antigravity: the folder's path is too long for its permission rules to fit "
+                            "on a Windows command line")
+        text = text.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+        # git variables could point it at a work tree (and its hooks) from anywhere
+        out, err, rc = run_command(argv, text, base, timeout, extra_env={"PWD": base},
+                                   drop_env=("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "OLDPWD"), stop_on_interrupt=True)
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+    if rc == 0 and not out.strip():
+        return "", AGY_NO_ANSWER, 1
+    return out, err, rc
 
 
 # ---------- detection (setup / doctor) ------------------------------------------------------------

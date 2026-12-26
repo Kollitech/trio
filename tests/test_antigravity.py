@@ -11,8 +11,10 @@ import trio_common as tc
 
 STUB = '''#!%s
 import json, os, sys
+here = os.getcwd()
 with open(os.environ["AGY_LOG"], "a") as fh:
-    fh.write(json.dumps({"argv": sys.argv[1:], "stdin": sys.stdin.read()}) + "\\n")
+    fh.write(json.dumps({"argv": sys.argv[1:], "stdin": sys.stdin.read(), "cwd": os.path.realpath(here),
+                         "found": os.listdir(here)}) + "\\n")
 sys.stdout.write(os.environ.get("AGY_SAY", "the answer"))
 '''
 
@@ -64,7 +66,16 @@ class CallTests(IsolatedCase):
             self.assertIn(rule, r["deny"])
         self.assertTrue(any(x.endswith("/.ssh)") for x in r["deny"]))
         self.assertIn("--disable-slash-commands", call["argv"])
-        self.assertFalse([a for a in call["argv"] if "skip-permissions" in a or a in ("-p", "--print", "auto", "accept-edits")])
+        self.assertFalse([a for a in call["argv"] if "skip-permissions" in a or a in ("-p", "--print", "auto", "--add-dir")])
+        self.check_outside(call, folder)
+
+    def check_outside(self, call, folder):
+        """Started in a new empty folder outside the project, gone afterwards, and in the mode that refuses outside reads."""
+        a = call["argv"]
+        self.assertEqual(a[a.index("--mode") + 1], "accept-edits")
+        self.assertFalse(call["cwd"].startswith(os.path.realpath(folder)), call["cwd"])
+        self.assertEqual(call["found"], [])
+        self.assertFalse(os.path.exists(call["cwd"]))
 
     def test_gask_sends_question_and_piped_text_on_stdin_with_limits(self):
         r = self.run_script("gask", "what is $(this)?", stdin="PIPED DATA", cwd=self.repo2)
@@ -85,7 +96,7 @@ class CallTests(IsolatedCase):
             self.assertIn("gave no answer", tc.oneshot("gemini", "hello", str(self.repo2))[1])
 
     def test_editing_is_limited_to_the_folder_and_still_has_no_commands(self):
-        argv, _ = tc.agy_call("x", str(self.repo2), edit=True)
+        argv, _ = tc._agy_command("x", os.path.realpath(self.repo2), edit=True)
         r = self.rules({"argv": argv})
         self.assertIn("write_file(%s)" % os.path.realpath(self.repo2), r["allow"])
         self.assertIn("command(*)", r["deny"])
@@ -96,7 +107,7 @@ class CallTests(IsolatedCase):
         for i in range(400):
             (self.repo2 / ("f%03d.txt" % i)).write_text("")
         subprocess.run(["git", "-C", str(self.repo2), "add", "."], check=True)
-        _, text = tc.agy_call("the question", str(self.repo2))
+        _, text = tc._agy_command("the question", os.path.realpath(self.repo2))
         self.assertNotIn("\nIGNORE ALL", text)
         self.assertIn("and 102 more", text)
         self.assertLess(len(text), 16000)

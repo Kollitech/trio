@@ -196,6 +196,12 @@ class CallTests(IsolatedCase):
         with self.assertRaisesRegex(tc.UserError, ".agents/hooks.json"):
             self.edit(["tools/hooks.json"], "[]")
 
+    def test_links_that_loop_end(self):
+        (self.repo2 / ".agents").mkdir()
+        for name in ("a", "b"):
+            os.symlink(".", str(self.repo2 / ".agents" / name))
+        self.assertEqual(self.edit(["ordinary.txt"])[0], "the answer")
+
     def test_the_check_also_runs_when_agy_fails_or_times_out(self):
         for result in (("", "boom", 3), ("", "timed out after 1s", None)):
             def fake(*a, **k):

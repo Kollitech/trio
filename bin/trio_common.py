@@ -1647,8 +1647,8 @@ def _agy_command(prompt, folder, edit=False, model=None):
     if model:
         argv += ["--model", model]
     if off:
-        note = ("You cannot read or write any file in this run: trio switched that off because the project folder is, holds "
-                "or is inside your home folder or a folder where keys are kept. Do not try, and do not run commands. Answer "
+        note = ("You cannot read or write any file in this run: trio switched that off because the project folder is your home "
+                "folder or above it, or holds or is inside a folder where keys are kept. Do not try, and do not run commands. Answer "
                 "from the text given here. If files are needed, say so: start trio from a project folder to let Gemini "
                 "read files.\n\n")
     else:
@@ -1696,7 +1696,7 @@ def _snapshot(folder):
     while todo:
         where, above = todo.pop()
         try:
-            entries = list(os.scandir(where))
+            entries = sorted(os.scandir(where), key=lambda e: e.name)        # the same order before and after
         except OSError:
             continue
         for entry in entries:
@@ -1716,8 +1716,8 @@ def _snapshot(folder):
                     found[name] = ("link", link, _content_mark(target))
                     continue
                 found[name] = ("link", link)
-                if (parts, target) not in followed and len(parts) < 40:      # a link loop ends here
-                    followed.add((parts, target))
+                if target not in followed:                           # a link loop ends here
+                    followed.add(target)
                     todo.append((target, parts))
             elif entry.is_dir(follow_symlinks=False):
                 if flagged and parts[-1].casefold() != ".git":

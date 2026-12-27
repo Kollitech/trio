@@ -43,8 +43,7 @@ class ProgramTests(unittest.TestCase):
         self.assertEqual(self.pick(("codex",))[2], "/x/codex")
 
 
-@unittest.skipIf(os.name == "nt", "the stub is a POSIX script")
-class CallTests(IsolatedCase):
+class CallTestsBase(IsolatedCase):
     def setUp(self):
         super().setUp()
         self.log = self.tmp / "agy.log"
@@ -83,6 +82,13 @@ class CallTests(IsolatedCase):
         self.assertEqual(call["found"], [])
         self.assertFalse(os.path.exists(call["cwd"]))
 
+    def edit(self, writes, content="new"):
+        with mock.patch.dict(os.environ, {"AGY_WRITE": ";".join(writes), "AGY_PROJECT": str(self.repo2), "AGY_CONTENT": content}):
+            return tc.agy_run("q", str(self.repo2), edit=True, timeout=60)
+
+
+@unittest.skipIf(os.name == "nt", "the stub is a POSIX script")
+class CallTests(CallTestsBase):
     def test_gask_sends_question_and_piped_text_on_stdin_with_limits(self):
         r = self.run_script("gask", "what is $(this)?", stdin="PIPED DATA", cwd=self.repo2)
         self.assertEqual((r.returncode, r.stdout), (0, "the answer"), r.stderr)
@@ -169,10 +175,6 @@ class CallTests(IsolatedCase):
             self.assertEqual(list(temp.iterdir()), [])
         self.assertFalse(self.log.exists())                                  # nothing was started
 
-    def edit(self, writes, content="new"):
-        with mock.patch.dict(os.environ, {"AGY_WRITE": ";".join(writes), "AGY_PROJECT": str(self.repo2), "AGY_CONTENT": content}):
-            return tc.agy_run("q", str(self.repo2), edit=True, timeout=60)
-
     def test_files_that_run_later_fail_the_run_at_any_depth_and_in_any_case(self):
         for rel in (".agents/hooks.json", ".AGENTS2/.Agents/hooks.json", "sub/deep/_AGENT/x", "a/.Agent/plugins/p/hooks.json",
                     "x/_agents/hooks.json", ".git/hooks/pre-commit", "vendor/.git/config", ".git/modules/m/hooks/post-checkout",
@@ -250,6 +252,82 @@ class CallTests(IsolatedCase):
                 "os.environ['TRIO_GEMINI_APPROVAL'] = 'yolo'; print(a.agent_cmd('gemini', 0))" % (str(BIN), str(BIN / "agents")))
         r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
         self.assertEqual(r.stdout.split("\n")[:2], ["agy", "agy --mode accept-edits"], r.stderr)
+
+
+@unittest.skipIf(os.name == "nt", "the stub is a POSIX script")
+class AfterCheckTests(CallTestsBase):
+    def fails(self, rel, content="new"):
+        with self.assertRaises(tc.UserError) as got:
+            self.edit([rel], content)
+        self.assertTrue(str(got.exception).startswith(repr(rel)[1:-1]), (rel, str(got.exception)))
+        self.assertTrue((self.repo2 / rel).exists(), rel)
+
+    def test_anything_new_under_a_git_folder_fails_the_run(self):
+        for rel in ("sub/.git/commondir", "a/.git/config", "b/.git/gitdir", "c/.git/HEAD", "d/.git/hooks/post-checkout",
+                    ".git/modules/logs/hooks/post-checkout", ".git/modules/refs/config", ".git/modules/objects/config",
+                    "logs/.git/config", "refs/.git/hooks/x", "objects/.git/commondir", ".git/objects/config",
+                    ".git/refs/x/commondir", ".git/logs/hooks/y", "e/.git/objects/aa/bb"):
+            self.fails(rel)
+
+    def test_a_change_to_git_data_is_seen_without_reading_it(self):
+        self.fails(".git/objects/planted", "one")
+        self.fails(".git/objects/planted", "two")                          # same name, same size
+        marks = tc._snapshot(os.path.realpath(self.repo2))
+        self.assertEqual(marks[".git/objects/planted"][0], "data")
+        self.assertEqual(marks[".git/config"][0], "file")
+        self.assertEqual(self.edit(["ordinary.txt"])[0], "the answer")     # what was there before passes
+
+    def test_names_that_a_file_system_may_read_as_the_same(self):
+        for rel in (".agent\u017f/hooks.json", "x/_agent\u017f/hooks.json", "y/.g\u200cit/config", "z/.GIT/commondir",
+                    "w/\uff0eagents/hooks.json"):
+            self.fails(rel)
+        for name, want in ((".agent\u017f", ".agents"), (".g\u200ci\ufefft", ".git"), ("_AGENT\u017f", "_agents")):
+            self.assertEqual(tc._fold(name), want)
+
+    def test_over_a_limit_before_the_run_nothing_is_started(self):
+        for limit, value in (("AGY_CHECK_MAX_FILES", 1), ("AGY_CHECK_MAX_BYTES", 10), ("AGY_CHECK_MAX_SECONDS", -1)):
+            with mock.patch.object(tc, limit, value), self.assertRaisesRegex(tc.UserError, "not starting.*more than"):
+                self.edit(["ordinary.txt"])
+        self.assertFalse(self.log.exists())
+
+    def test_over_a_limit_after_the_run_it_fails_and_names_the_reason(self):
+        with mock.patch.object(tc, "AGY_CHECK_MAX_BYTES", 100000):
+            with self.assertRaisesRegex(tc.UserError, "reported as failed.*more than 100000 bytes"):
+                self.edit([".agents/big"], "x" * 120000)
+        (self.repo2 / ".agents" / "big").unlink()
+        count = len(tc._snapshot(os.path.realpath(self.repo2)))
+        with mock.patch.object(tc, "AGY_CHECK_MAX_FILES", count):
+            with self.assertRaisesRegex(tc.UserError, "reported as failed.*more than %d files" % count):
+                self.edit([".agents/one-more"])
+
+    def test_the_limits_count_only_what_is_compared(self):
+        for i in range(50):
+            (self.repo2 / ("plain%d" % i)).write_text("y" * 10000)
+        count = len(tc._snapshot(os.path.realpath(self.repo2)))
+        with mock.patch.object(tc, "AGY_CHECK_MAX_FILES", count), mock.patch.object(tc, "AGY_CHECK_MAX_BYTES", 200000):
+            self.assertEqual(self.edit(["ordinary.txt"])[0], "the answer")
+
+    def test_an_incomplete_check_does_not_hide_another_error(self):
+        def fake(*a, **k):
+            (self.repo2 / ".agents").mkdir()
+            (self.repo2 / ".agents" / "big").write_text("x" * 120000)
+            raise KeyboardInterrupt
+        with mock.patch.object(tc, "run_command", fake), mock.patch.object(tc, "AGY_CHECK_MAX_BYTES", 100000), \
+                mock.patch("sys.stderr") as err, self.assertRaises(KeyboardInterrupt):
+            tc.agy_run("q", str(self.repo2), edit=True)
+        self.assertIn("could not all be checked", "".join(str(c.args[0]) for c in err.write.call_args_list))
+
+    @unittest.skipIf(not hasattr(os, "geteuid") or os.geteuid() == 0, "needs a folder that cannot be listed")
+    def test_a_hook_folder_that_cannot_be_listed_fails_closed(self):
+        hooks = self.repo2 / ".agents"
+        hooks.mkdir()
+        hooks.chmod(0o300)
+        try:
+            with self.assertRaisesRegex(tc.UserError, "cannot be listed"):
+                self.edit(["ordinary.txt"])
+        finally:
+            hooks.chmod(0o700)
+        self.assertFalse(self.log.exists())
 
 
 if __name__ == "__main__":

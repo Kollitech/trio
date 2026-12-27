@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.request
 from pathlib import Path
 
@@ -1661,49 +1662,109 @@ def _agy_command(prompt, folder, edit=False, model=None):
     return argv, note + prompt
 
 
+# Characters that HFS+ leaves out when it compares names, so that ".g\u200cit" is ".git" there
+_IGNORED_IN_NAMES = dict.fromkeys(i for a, b in ((0x200C, 0x200F), (0x202A, 0x202E), (0x206A, 0x206F), (0xFEFF, 0xFEFF))
+                                  for i in range(a, b + 1))
+
+
+def _fold(name):
+    """A file name as a file system that ignores letter case or character form may see it (macOS takes the long s,
+    U+017F, for s). Generous on purpose: a name that only might be the same is treated as the same."""
+    name = unicodedata.normalize("NFKC", name.translate(_IGNORED_IN_NAMES))
+    return unicodedata.normalize("NFKC", name.casefold())
+
+
 def _runs_later(parts):
-    """Is this path (its components below the folder) one that a later agy or git run would execute: anything in a
-    hook folder, or git's hooks and config (also a submodule's or worktree's, and a .git that is a file or link)."""
-    low = [p.casefold() for p in parts]
-    if any(p in AGY_HOOK_DIRS for p in low):
-        return True
-    if ".git" not in low:
-        return False
-    rest = low[low.index(".git") + 1:]
-    return not rest or "hooks" in rest or rest[-1].startswith("config")
+    """Is this path (its components below the folder) one that a later agy or git run would execute or follow:
+    anything in a hook folder, and anything at all named .git or below it."""
+    return any(p == ".git" or p in AGY_HOOK_DIRS for p in map(_fold, parts))
 
 
-def _content_mark(path):
+def _git_bulk(parts):
+    """Is this in the objects, logs or refs folder that sits directly in a .git folder? Those hold git's data and can
+    be large, so their files are compared by size and dates and are not read."""
+    low = [_fold(p) for p in parts]
+    return any(a == ".git" and b in ("objects", "logs", "refs") for a, b in zip(low, parts[1:]))
+
+
+# How much one look at the files that run later may cost. Past any of these the check is incomplete, so the run fails.
+AGY_CHECK_MAX_FILES = 200000            # files, folders and links that are compared
+AGY_CHECK_MAX_BYTES = 1 << 30           # bytes read
+AGY_CHECK_MAX_SECONDS = 60              # the whole walk
+
+
+class _CheckIncomplete(UserError):
+    pass
+
+
+class _Budget:
+    def __init__(self):
+        self.files = self.bytes = 0
+        self.end = time.monotonic() + AGY_CHECK_MAX_SECONDS
+
+    def clock(self, name):
+        if time.monotonic() > self.end:
+            raise _CheckIncomplete("more than %g seconds were needed (at %r)" % (AGY_CHECK_MAX_SECONDS, name))
+
+    def file(self, name):
+        self.files += 1
+        if self.files > AGY_CHECK_MAX_FILES:
+            raise _CheckIncomplete("more than %d files to compare (at %r)" % (AGY_CHECK_MAX_FILES, name))
+
+    def read(self, count, name):
+        self.bytes += count
+        if self.bytes > AGY_CHECK_MAX_BYTES:
+            raise _CheckIncomplete("more than %d bytes to read (at %r)" % (AGY_CHECK_MAX_BYTES, name))
+        self.clock(name)
+
+
+def _content_mark(path, name, budget, bulk=False):
     """What a file holds, so that a change shows whatever its dates say. Only ordinary files are opened."""
     try:
         st = os.stat(path)
-        if not stat.S_ISREG(st.st_mode):
-            return ("other", stat.S_IFMT(st.st_mode))
+    except OSError:
+        return ("missing",)
+    if not stat.S_ISREG(st.st_mode):
+        return ("other", stat.S_IFMT(st.st_mode))
+    dates = (stat.S_IMODE(st.st_mode), st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    if bulk:
+        return ("data",) + dates
+    try:
         digest = hashlib.sha256()
         with open(path, "rb") as fh:
             for chunk in iter(lambda: fh.read(1 << 20), b""):
+                budget.read(len(chunk), name)
                 digest.update(chunk)
         return ("file", stat.S_IMODE(st.st_mode), digest.hexdigest())
     except OSError:
-        return ("unreadable",)
+        return ("unreadable",) + dates
 
 
 def _snapshot(folder):
     """{path below folder: mark} for everything _runs_later, at any depth. A link with such a name is followed, since
-    writing to what it points at changes what would run."""
+    writing to what it points at changes what would run. Raises _CheckIncomplete rather than leave any of it out."""
     found, followed = {}, set()
+    budget = _Budget()
     todo = [(folder, ())]
     while todo:
         where, above = todo.pop()
+        budget.clock("/".join(above))
         try:
             entries = sorted(os.scandir(where), key=lambda e: e.name)        # the same order before and after
+        except (FileNotFoundError, NotADirectoryError):
+            continue
         except OSError:
+            if _runs_later(above):          # a folder that cannot be listed may still be written to
+                raise _CheckIncomplete("the folder %r cannot be listed" % "/".join(above))
             continue
         for entry in entries:
             parts = above + (entry.name,)
             flagged = _runs_later(parts)
-            in_git = ".git" in [p.casefold() for p in above]
             name = "/".join(parts)
+            budget.clock(name)
+            if flagged:
+                budget.file(name)
+            bulk = flagged and _git_bulk(parts)
             if entry.is_symlink():
                 if not flagged:
                     continue
@@ -1713,26 +1774,30 @@ def _snapshot(folder):
                 except OSError:
                     link = ""
                 if not os.path.isdir(target):
-                    found[name] = ("link", link, _content_mark(target))
+                    found[name] = ("link", link, _content_mark(target, name, budget, bulk))
                     continue
                 found[name] = ("link", link)
-                if target not in followed:                           # a link loop ends here
-                    followed.add(target)
+                # a link loop ends here; a folder seen as bulk data is looked at again when reached as anything else
+                if (target, bulk) not in followed:
+                    followed.add((target, bulk))
                     todo.append((target, parts))
             elif entry.is_dir(follow_symlinks=False):
-                if flagged and parts[-1].casefold() != ".git":
+                if flagged:
                     found[name] = ("dir",)
-                if not (in_git and entry.name.casefold() in ("objects", "logs", "refs")):
-                    todo.append((entry.path, parts))
+                todo.append((entry.path, parts))
             elif flagged:
-                found[name] = _content_mark(entry.path)
+                found[name] = _content_mark(entry.path, name, budget, bulk)
     return found
 
 
 def _planted(before, folder):
     after = _snapshot(folder)
     new = sorted(n for n, mark in after.items() if before.get(n) != mark)
-    return [n for n in new if not any(x.startswith(n + "/") for x in new)]      # name the file, not its new folders too
+    holders = set()                                    # name the file, not its new folders too
+    for n in new:
+        parts = n.split("/")
+        holders.update("/".join(parts[:i]) for i in range(1, len(parts)))
+    return [n for n in new if n not in holders]
 
 
 def _planted_message(names, folder):
@@ -1766,7 +1831,11 @@ def agy_run(prompt, cwd=None, edit=False, model=None, timeout=None):
             raise UserError("not starting Antigravity: the folder's path is too long for its permission rules to fit "
                             "on a Windows command line")
         text = text.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
-        before = _snapshot(folder) if edit and not _agy_reading_off(folder) else None
+        try:
+            before = _snapshot(folder) if edit and not _agy_reading_off(folder) else None
+        except _CheckIncomplete as e:
+            raise UserError("not starting Antigravity: the files in %s that run later cannot all be checked, because "
+                            "%s" % (folder, e))
         done = False
         try:
             # git variables could point it at a work tree (and its hooks) from anywhere
@@ -1776,11 +1845,16 @@ def agy_run(prompt, cwd=None, edit=False, model=None, timeout=None):
             done = True
         finally:                 # also after a timeout, a failure or Ctrl-C
             if before is not None:
-                names = _planted(before, folder)
-                if names and done:
-                    raise UserError(_planted_message(names, folder))
-                if names:        # already on the way out with another error: still say it
-                    sys.stderr.write("trio: %s\n" % _planted_message(names, folder))
+                try:
+                    names = _planted(before, folder)
+                    problem = _planted_message(names, folder) if names else ""
+                except _CheckIncomplete as e:
+                    problem = ("the run is reported as failed: the files in %s that run later could not all be checked "
+                               "afterwards, because %s. Check them before using agy or git there" % (folder, e))
+                if problem and done:
+                    raise UserError(problem)
+                if problem:      # already on the way out with another error: still say it
+                    sys.stderr.write("trio: %s\n" % problem)
     finally:
         shutil.rmtree(base, ignore_errors=True)
     if rc == 0 and not out.strip():

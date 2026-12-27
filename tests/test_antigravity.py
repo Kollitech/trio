@@ -29,7 +29,10 @@ if os.environ.get("AGY_PIDFILE"):                                        # a run
 with open(os.environ["AGY_LOG"], "a") as fh:
     fh.write(json.dumps({"argv": sys.argv[1:], "stdin": sys.stdin.read(), "cwd": os.path.realpath(here),
                          "found": os.listdir(here)}) + "\\n")
-sys.stdout.write(os.environ.get("AGY_SAY", "the answer"))
+if os.environ.get("AGY_HEX"):
+    sys.stdout.buffer.write(bytes.fromhex(os.environ["AGY_HEX"]))
+else:
+    sys.stdout.write(os.environ.get("AGY_SAY", "the answer"))
 '''
 
 
@@ -430,6 +433,13 @@ class SignalTests(CallTestsBase):
     def test_nothing_is_left_listed_after_a_run(self):
         tc.agy_run("q", str(self.repo2))
         self.assertEqual(tc._AGY_LIVE, {})
+
+
+@unittest.skipIf(os.name == "nt", "the stub is a POSIX script")
+class OutputTests(CallTestsBase):
+    def test_an_answer_that_is_not_valid_utf8_is_not_lost(self):
+        r = self.run_script("gask", "q", cwd=self.repo2, env={"AGY_HEX": b"caf\xe9 \xff done".hex()})
+        self.assertEqual((r.returncode, r.stdout), (0, "caf\ufffd \ufffd done"), r.stderr)
 
 
 if __name__ == "__main__":

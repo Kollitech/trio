@@ -599,6 +599,7 @@ def run_main(main, prog, argv):
                 stream.reconfigure(encoding="utf-8", errors="replace")
             except (AttributeError, ValueError, OSError):
                 pass
+    stop_agy_on_signals()      # here, on the main thread: runs may later be made on worker threads
     try:
         rc = main(argv)
     except KeyboardInterrupt:
@@ -1349,10 +1350,71 @@ def _kill_group(p):
         pass
 
 
-def run_command(cmd, stdin_text, cwd, timeout, extra_env=None, drop_env=(), stop_on_interrupt=False):
+# ---------- SIGTERM / SIGHUP during an Antigravity run ----------
+# agy runs in its own process group, so a signal to trio (a closed terminal, `kill`) does not reach it. The handler
+# stops the groups trio started and removes their folders, then lets the signal do what it did before. It takes no
+# lock and raises nothing, so it also covers runs on worker threads. Native Windows has no handler.
+_AGY_LIVE = {}            # temporary folder of a run -> (its child or None, the folder it may edit or "")
+_AGY_PREVIOUS = {}
+_agy_starting = []        # one item per run that is being started and is not yet in _AGY_LIVE
+_agy_pending = []         # a signal that arrived meanwhile
+
+
+class _Starting:
+    """Holds back a stop while something is made that the handler could not yet find."""
+
+    def __enter__(self):
+        _agy_starting.append(1)
+
+    def __exit__(self, *exc):
+        _agy_starting.pop()
+        if _agy_pending and not _agy_starting:
+            os.kill(os.getpid(), _agy_pending[0])
+
+
+def _agy_stop(signum, frame):
+    _agy_pending.append(signum)            # first: whoever is starting a run looks here when it is done
+    if _agy_starting:
+        return
+    for base, (child, edited) in list(_AGY_LIVE.items()):
+        if child is not None:
+            _kill_group(child)
+        for _ in range(20):                # the dying child may still be writing there
+            shutil.rmtree(base, ignore_errors=True)
+            if not os.path.lexists(base):
+                break
+            time.sleep(0.05)
+        if edited:
+            try:
+                os.write(2, ("trio: stopped during an editing Antigravity run; the files that run later were not "
+                             "checked in %s\n" % edited).encode("utf-8", "replace"))
+            except OSError:
+                pass
+    signal.signal(signum, _AGY_PREVIOUS.get(signum, signal.SIG_DFL))
+    os.kill(os.getpid(), signum)
+
+
+def stop_agy_on_signals():
+    """Install the handler above (main thread only). A signal that is ignored, as under nohup, stays ignored."""
+    if is_windows() or threading.current_thread() is not threading.main_thread():
+        return
+    for name in ("SIGTERM", "SIGHUP"):
+        signum = getattr(signal, name, None)
+        if signum is None:
+            continue
+        previous = signal.getsignal(signum)
+        if previous in (signal.SIG_IGN, None, _agy_stop):
+            continue
+        _AGY_PREVIOUS[signum] = previous
+        signal.signal(signum, _agy_stop)
+
+
+def run_command(cmd, stdin_text, cwd, timeout, extra_env=None, drop_env=(), stop_on_interrupt=False,
+                watch=None):
     """Run cmd in its own process group; kill that group on timeout. Returns (stdout, stderr, rc|None).
     On Windows: its own console process group, the whole tree is stopped with taskkill on timeout, text is
-    UTF-8 and travels as bytes (no newline translation). stop_on_interrupt: Ctrl-C ends the child on POSIX too."""
+    UTF-8 and travels as bytes (no newline translation). stop_on_interrupt: Ctrl-C ends the child on POSIX too.
+    watch: the key in _AGY_LIVE under which the child is listed for the signal handler while it runs."""
     e = dict(os.environ)
     e.update(extra_env or {})
     for k in drop_env:
@@ -1364,23 +1426,26 @@ def run_command(cmd, stdin_text, cwd, timeout, extra_env=None, drop_env=(), stop
     suspended = bool(win and job is not None and job.h is not None and os.name == "nt")
     if suspended:                        # start frozen, join the job, then let it run: it cannot start a grandchild first
         group = {"creationflags": group["creationflags"] | 0x00000004}       # CREATE_SUSPENDED
-    try:
-        kw = {} if win else {"text": True}
-        p = subprocess.Popen(cmd, stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd, env=e,
-                             **group, **kw)
-    except OSError as ex:
+    with _Starting():
+        try:
+            kw = {} if win else {"encoding": "utf-8", "errors": "replace"}
+            p = subprocess.Popen(cmd, stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd, env=e,
+                                 **group, **kw)
+            if watch is not None:
+                _AGY_LIVE[watch] = (p, _AGY_LIVE[watch][1])
+        except OSError as ex:
+            if job is not None:
+                job.close()
+            return "", f"could not start {cmd[0]}: {ex}", 127
+        data = stdin_text.encode("utf-8", "replace") if (win and stdin_text is not None) else stdin_text
         if job is not None:
-            job.close()
-        return "", f"could not start {cmd[0]}: {ex}", 127
-    data = stdin_text.encode("utf-8", "replace") if (win and stdin_text is not None) else stdin_text
-    if job is not None:
-        job.assign(p)
-    if suspended:
-        if not _resume(p):
-            kill_tree(p)
-            job.close()
-            return "", f"could not start {cmd[0]}: the new process could not be resumed", 127
+            job.assign(p)
+        if suspended:
+            if not _resume(p):
+                kill_tree(p)
+                job.close()
+                return "", f"could not start {cmd[0]}: the new process could not be resumed", 127
 
     def stop_all():
         """Timeout or Ctrl-C: end the child and everything it started."""
@@ -1394,30 +1459,34 @@ def run_command(cmd, stdin_text, cwd, timeout, extra_env=None, drop_env=(), stop
             err = err.decode("utf-8", "replace").replace("\r\n", "\n") if isinstance(err, bytes) else err
         return out or "", err or ""
     try:
-        out, err = p.communicate(data, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        stop_all()
         try:
-            p.communicate(timeout=5)
-        except Exception:
-            pass
-        if job is not None:
-            job.close()
-        return "", f"timed out after {timeout:g}s", None
-    except BrokenPipeError:
-        out, err = "", "child closed its input early"
-    except KeyboardInterrupt:
-        if win or stop_on_interrupt:
+            out, err = p.communicate(data, timeout=timeout)
+        except subprocess.TimeoutExpired:
             stop_all()
-        if job is not None:
-            job.close()
-        raise
-    if not win:
-        _kill_group(p)   # sweep any stragglers that outlived the CLI
-    else:
-        job.close()      # Windows: closing the job ends stragglers (no PID is ever signalled after exit)
-    out, err = done(out, err)
-    return out, err, p.returncode
+            try:
+                p.communicate(timeout=5)
+            except Exception:
+                pass
+            if job is not None:
+                job.close()
+            return "", f"timed out after {timeout:g}s", None
+        except BrokenPipeError:
+            out, err = "", "child closed its input early"
+        except KeyboardInterrupt:
+            if win or stop_on_interrupt:
+                stop_all()
+            if job is not None:
+                job.close()
+            raise
+        if not win:
+            _kill_group(p)   # sweep any stragglers that outlived the CLI
+        else:
+            job.close()      # Windows: closing the job ends stragglers (no PID is ever signalled after exit)
+        out, err = done(out, err)
+        return out, err, p.returncode
+    finally:
+        if watch is not None:            # reaped or stopped: its group must not be signalled again
+            _AGY_LIVE[watch] = (None, _AGY_LIVE[watch][1])
 
 
 def oneshot(agent, prompt, cwd=None, timeout=600, live_title=None):
@@ -1823,7 +1892,10 @@ def agy_run(prompt, cwd=None, edit=False, model=None, timeout=None):
     it starts in a new empty folder and is given the project by path. The prompt goes on stdin: with -p it would
     ignore piped data. Raises UserError when the run is refused."""
     folder = os.path.realpath(str(cwd) if cwd else getcwd())
-    base = os.path.realpath(tempfile.mkdtemp(prefix="trio-agy-"))
+    stop_agy_on_signals()
+    with _Starting():
+        base = os.path.realpath(tempfile.mkdtemp(prefix="trio-agy-"))
+        _AGY_LIVE[base] = (None, folder if edit else "")
     try:
         _check_scratch(base, folder)
         argv, text = _agy_command(prompt, folder, edit, model)
@@ -1841,7 +1913,7 @@ def agy_run(prompt, cwd=None, edit=False, model=None, timeout=None):
             # git variables could point it at a work tree (and its hooks) from anywhere
             out, err, rc = run_command(argv, text, base, timeout, extra_env={"PWD": base},
                                        drop_env=("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "OLDPWD"),
-                                       stop_on_interrupt=True)
+                                       stop_on_interrupt=True, watch=base)
             done = True
         finally:                 # also after a timeout, a failure or Ctrl-C
             if before is not None:
@@ -1857,6 +1929,7 @@ def agy_run(prompt, cwd=None, edit=False, model=None, timeout=None):
                     sys.stderr.write("trio: %s\n" % problem)
     finally:
         shutil.rmtree(base, ignore_errors=True)
+        _AGY_LIVE.pop(base, None)
     if rc == 0 and not out.strip():
         return "", AGY_NO_ANSWER, 1
     return out, err, rc

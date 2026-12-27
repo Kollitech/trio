@@ -1,9 +1,11 @@
 """trio's Gemini agent running on Antigravity CLI (agy). A stub records what it is given; no network."""
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 from helpers import IsolatedCase, BIN
@@ -18,6 +20,12 @@ for rel in filter(None, os.environ.get("AGY_WRITE", "").split(";")):     # a mod
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as fh:
         fh.write(os.environ.get("AGY_CONTENT", "new"))
+if os.environ.get("AGY_PIDFILE"):                                        # a run that takes long
+    import time
+    sys.stdin.read()
+    with open(os.environ["AGY_PIDFILE"], "w") as fh:
+        fh.write("%%d\\n" %% os.getpid())
+    time.sleep(60)
 with open(os.environ["AGY_LOG"], "a") as fh:
     fh.write(json.dumps({"argv": sys.argv[1:], "stdin": sys.stdin.read(), "cwd": os.path.realpath(here),
                          "found": os.listdir(here)}) + "\\n")
@@ -328,6 +336,100 @@ class AfterCheckTests(CallTestsBase):
         finally:
             hooks.chmod(0o700)
         self.assertFalse(self.log.exists())
+
+
+THREADED = """import sys, threading
+sys.path.insert(0, sys.argv[1])
+import trio_common as tc
+def main(argv):
+    t = threading.Thread(target=tc.agy_run, args=("q", argv[0]))
+    t.start()
+    t.join()
+    return 0
+tc.run_main(main, "x", sys.argv[2:])
+"""
+
+DEFERRED = """import os, signal, sys
+sys.path.insert(0, sys.argv[1])
+import trio_common as tc
+tc.stop_agy_on_signals()
+with tc._Starting():
+    os.kill(os.getpid(), signal.SIGTERM)
+    for _ in range(1000):
+        pass
+    print("still here", flush=True)
+print("not reached", flush=True)
+"""
+
+
+@unittest.skipIf(os.name == "nt", "POSIX signals")
+class SignalTests(CallTestsBase):
+    def start(self, command, **kw):
+        temp = self.tmp / "temp"
+        temp.mkdir(exist_ok=True)
+        pidfile = self.tmp / "agy.pid"
+        if pidfile.exists():
+            pidfile.unlink()
+        env = dict(os.environ, TMPDIR=str(temp), AGY_PIDFILE=str(pidfile))
+        p = subprocess.Popen(command, cwd=str(self.repo2), env=env, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, **kw)
+        self.addCleanup(p.stderr.close)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.until(lambda: pidfile.exists() and pidfile.read_text().endswith("\n"))
+        child = int(pidfile.read_text())
+        self.assertEqual(len(list(temp.glob("trio-agy-*"))), 1)
+        return p, child, temp
+
+    def until(self, what):
+        end = time.time() + 30
+        while not what():
+            self.assertLess(time.time(), end, "timed out")
+            time.sleep(0.02)
+
+    def gone(self, pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    def stops(self, command, signum):
+        p, child, temp = self.start(command)
+        p.send_signal(signum)
+        self.assertEqual(p.wait(timeout=30), -signum, p.stderr.read())      # still ends by the signal, as before
+        self.until(lambda: self.gone(child))
+        self.assertEqual(list(temp.glob("trio-agy-*")), [])
+
+    def test_sigterm_and_sighup_stop_agy_and_remove_its_folder(self):
+        gask = [sys.executable, str(BIN / "gask"), "q"]
+        team = [sys.executable, str(BIN / "team"), "-q", "--lead", "gemini", "--reviewer", "none", "what is this?"]
+        for command in (gask, team):
+            for signum in (signal.SIGTERM, signal.SIGHUP):
+                self.stops(command, signum)
+
+    def test_also_for_a_run_on_a_worker_thread(self):
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            self.stops([sys.executable, "-c", THREADED, str(BIN), str(self.repo2)], signum)
+
+    def test_an_ignored_signal_stays_ignored(self):
+        p, child, temp = self.start([sys.executable, str(BIN / "gask"), "q"],
+                                    preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))
+        p.send_signal(signal.SIGHUP)                                        # as under nohup
+        time.sleep(0.5)
+        self.assertIsNone(p.poll())
+        self.assertFalse(self.gone(child))
+        p.send_signal(signal.SIGTERM)
+        self.assertEqual(p.wait(timeout=30), -signal.SIGTERM)
+        self.until(lambda: self.gone(child))
+
+    def test_a_signal_while_a_run_is_being_started_waits_until_it_can_be_stopped(self):
+        r = subprocess.run([sys.executable, "-c", DEFERRED, str(BIN)], capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stdout), (-signal.SIGTERM, "still here\n"), r.stderr)
+
+    def test_nothing_is_left_listed_after_a_run(self):
+        tc.agy_run("q", str(self.repo2))
+        self.assertEqual(tc._AGY_LIVE, {})
 
 
 if __name__ == "__main__":

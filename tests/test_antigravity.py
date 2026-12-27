@@ -442,6 +442,7 @@ class OutputTests(CallTestsBase):
         self.assertEqual((r.returncode, r.stdout), (0, "caf\ufffd \ufffd done"), r.stderr)
 
 
+@unittest.skipIf(os.name == "nt", "POSIX paths")
 class AliasTests(IsolatedCase):
     def test_the_data_volume_and_the_folders_above_it_hold_home(self):
         with mock.patch.object(sys, "platform", "darwin"):

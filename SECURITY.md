@@ -35,8 +35,8 @@ Covered:
 - No file is read or written when the project is your home folder or above it, or holds or is inside `~/.ssh`,
   `~/.aws`, `~/.gnupg`, `~/.config/gh` or `~/.gemini`. Start trio from a project folder to let it read files.
 - Today `team` never gives Antigravity a build, so trio's commands only run it read-only. A run that may edit is
-  limited anyway: it cannot write `.git`, `.agents`, `.agent`, `_agents` or `_agent` at the top of the project. Deeper
-  down there is no rule for this: trio compares everything in those folders, and in every `.git`, before and after,
+  limited anyway: it is denied `.git`, `.agents`, `.agent`, `_agents` or `_agent` at the top of the project. An odd
+  spelling the file system treats as the same name can still be written there, and deeper down there is no rule: trio compares everything in those folders, and in every `.git`, before and after,
   and reports the run as failed, naming the files. It also fails the run when there is too much to compare. It does
   not delete anything. Git work by you or an editor during such a run also changes `.git` and fails it.
 - If trio gets SIGTERM or SIGHUP (a closed terminal) during a run, it stops `agy` and removes the temporary folder.

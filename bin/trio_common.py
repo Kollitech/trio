@@ -1663,7 +1663,15 @@ def _holds(folder, target):
     """Is `target` the folder itself or somewhere below it? Deliberately generous: letter case is ignored, links are
     looked at both as written and resolved, and the file system is asked whether two names are the same folder."""
     want = os.path.normpath(folder).casefold()
-    for t in {os.path.abspath(target), os.path.realpath(target)}:
+    targets = {os.path.abspath(target), os.path.realpath(target)}
+    if sys.platform == "darwin":       # firmlinks: the same files are also found below the data volume
+        targets |= {"/System/Volumes/Data" + t for t in targets if t.startswith("/")}
+    for t in targets:
+        try:                           # another name for a root: the target's whole path is found below the folder
+            if os.path.samefile(os.path.join(folder, os.path.splitdrive(t)[1].lstrip("/\\")), t):
+                return True
+        except OSError:
+            pass
         for p in _parents(t):
             if p.casefold() == want:
                 return True

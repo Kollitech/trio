@@ -442,5 +442,22 @@ class OutputTests(CallTestsBase):
         self.assertEqual((r.returncode, r.stdout), (0, "caf\ufffd \ufffd done"), r.stderr)
 
 
+class AliasTests(IsolatedCase):
+    def test_the_data_volume_and_the_folders_above_it_hold_home(self):
+        with mock.patch.object(sys, "platform", "darwin"):
+            for folder in ("/System/Volumes/Data", "/System/Volumes", "/System", "/system/volumes/data"):
+                self.assertTrue(tc._agy_reading_off(folder), folder)
+            self.assertFalse(tc._agy_reading_off(str(self.tmp / "work" / "app")))
+            self.assertFalse(tc._agy_reading_off("/System/Volumes/Data/nowhere/app"))
+
+    def test_another_name_for_a_root_is_seen_by_asking_the_file_system(self):
+        home = str(self.home)
+        alias = os.path.join(os.path.abspath(os.sep) + "alias", home.lstrip(os.sep))
+        real = os.path.samefile
+        with mock.patch.object(os.path, "samefile", lambda a, b: (a, b) == (alias, home) or real(a, b)):
+            self.assertTrue(tc._holds(os.path.abspath(os.sep) + "alias", home))
+        self.assertFalse(tc._holds(os.path.abspath(os.sep) + "alias", home))
+
+
 if __name__ == "__main__":
     unittest.main()

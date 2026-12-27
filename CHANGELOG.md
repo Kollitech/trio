@@ -18,9 +18,17 @@ Antigravity (`agy`) background runs (`gask`, `team`, the MCP tools, `trio train`
   link. Before, they could be read.
 - File reading is off when the project is your home folder or above it, or holds or is inside a folder where keys
   are kept. `~/.gemini` is denied.
-- A run that may edit cannot write `.git` or the `.agents` folders at the top of the project, and is reported as
-  failed if it leaves new or changed `.agents` hooks, git hooks or git config deeper in it. That check does not see
-  every git file that can redirect git (a nested `.git/commondir`, for one).
+- A run that may edit is denied `.git` and the `.agents` folders at the top of the project, and is reported as
+  failed if it leaves new or changed files in `.agents` folders (in any spelling) or in any `.git` in it. SECURITY.md says what
+  that check does not cover.
+- The check after an editing run now covers every file in every `.git` (before, a nested `.git/commondir` passed, and
+  so did hooks in a submodule named `logs`, `refs` or `objects`), matches names the way a case-folding file system
+  does, and fails the run when it cannot compare everything.
+- SIGTERM and SIGHUP stop a running `agy` and remove its temporary folder (not on native Windows).
+- A macOS data-volume path, such as `/System/Volumes/Data`, counts as holding your home folder.
+
+### Fixed
+- `gask` no longer loses an Antigravity answer that is not valid UTF-8.
 
 ## 0.3.0 — 23 December 2026
 

@@ -35,11 +35,12 @@ Covered:
 - No file is read or written when the project is your home folder or above it, or holds or is inside `~/.ssh`,
   `~/.aws`, `~/.gnupg`, `~/.config/gh` or `~/.gemini`. Start trio from a project folder to let it read files.
 - Today `team` never gives Antigravity a build, so trio's commands only run it read-only. A run that may edit is
-  limited anyway: it cannot write `.git`, `.agents`, `.agent`, `_agents` or `_agent` at the top of the project. Deeper
-  down there is no rule for this: trio compares those folders (and git's hooks and config) before and after, and
-  reports the run as failed, naming the files. It does not delete them. The check is not complete: other files
-  inside a nested `.git` that redirect git (such as `commondir`) are not compared, so review what an editing run
-  changed before running git in a nested repository.
+  limited anyway: it is denied `.git`, `.agents`, `.agent`, `_agents` or `_agent` at the top of the project. An odd
+  spelling the file system treats as the same name can still be written there, and deeper down there is no rule: trio compares everything in those folders, and in every `.git`, before and after,
+  and reports the run as failed, naming the files. It also fails the run when there is too much to compare. It does
+  not delete anything. Git work by you or an editor during such a run also changes `.git` and fails it.
+- If trio gets SIGTERM or SIGHUP (a closed terminal) during a run, it stops `agy` and removes the temporary folder.
+  Native Windows has no such handling, and nothing can do this after SIGKILL.
 
 Not covered:
 - **Web search and helper agents** have no permission rule that refuses them. Text given to `agy`, or read by it, can
@@ -47,7 +48,11 @@ Not covered:
 - **Your own global `agy` settings still apply.** Folders you have allowed there can be read (and, in an editing run,
   written) in trio's runs too. A broad one, such as your home folder, also weakens trio's denies, because a deny for a
   folder below an allowed one can be bypassed by changing its letter case.
-- Other files that run later but are not listed above (a `Makefile`, `package.json` scripts, another tool's settings)
-  can be changed by an editing run. Review the changes.
+- The before-and-after comparison covers only those names. An editing run can still change other files that run later
+  (a `Makefile`, `package.json` scripts, another tool's settings, hooks kept in `core.hooksPath` such as `.husky`), a
+  file or folder outside `.git` that git's settings already point to, or make a bare repository in a folder not named
+  `.git`. Deleted files are not reported, and after a run stopped by a signal nothing is compared. Review the changes
+  before using git there.
+- An agent added with `trio add ... --ask "agy ..."` gets none of these limits and starts in your project.
 - **The interactive Gemini pane** is `agy` as you run it yourself: it starts in your project and runs its hooks.
   Do not open a session with `agy` in a repository you do not trust.

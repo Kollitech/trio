@@ -1,9 +1,11 @@
 """trio's Gemini agent running on Antigravity CLI (agy). A stub records what it is given; no network."""
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 from helpers import IsolatedCase, BIN
@@ -18,10 +20,19 @@ for rel in filter(None, os.environ.get("AGY_WRITE", "").split(";")):     # a mod
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as fh:
         fh.write(os.environ.get("AGY_CONTENT", "new"))
+if os.environ.get("AGY_PIDFILE"):                                        # a run that takes long
+    import time
+    sys.stdin.read()
+    with open(os.environ["AGY_PIDFILE"], "w") as fh:
+        fh.write("%%d\\n" %% os.getpid())
+    time.sleep(60)
 with open(os.environ["AGY_LOG"], "a") as fh:
     fh.write(json.dumps({"argv": sys.argv[1:], "stdin": sys.stdin.read(), "cwd": os.path.realpath(here),
                          "found": os.listdir(here)}) + "\\n")
-sys.stdout.write(os.environ.get("AGY_SAY", "the answer"))
+if os.environ.get("AGY_HEX"):
+    sys.stdout.buffer.write(bytes.fromhex(os.environ["AGY_HEX"]))
+else:
+    sys.stdout.write(os.environ.get("AGY_SAY", "the answer"))
 '''
 
 
@@ -43,8 +54,7 @@ class ProgramTests(unittest.TestCase):
         self.assertEqual(self.pick(("codex",))[2], "/x/codex")
 
 
-@unittest.skipIf(os.name == "nt", "the stub is a POSIX script")
-class CallTests(IsolatedCase):
+class CallTestsBase(IsolatedCase):
     def setUp(self):
         super().setUp()
         self.log = self.tmp / "agy.log"
@@ -83,6 +93,13 @@ class CallTests(IsolatedCase):
         self.assertEqual(call["found"], [])
         self.assertFalse(os.path.exists(call["cwd"]))
 
+    def edit(self, writes, content="new"):
+        with mock.patch.dict(os.environ, {"AGY_WRITE": ";".join(writes), "AGY_PROJECT": str(self.repo2), "AGY_CONTENT": content}):
+            return tc.agy_run("q", str(self.repo2), edit=True, timeout=60)
+
+
+@unittest.skipIf(os.name == "nt", "the stub is a POSIX script")
+class CallTests(CallTestsBase):
     def test_gask_sends_question_and_piped_text_on_stdin_with_limits(self):
         r = self.run_script("gask", "what is $(this)?", stdin="PIPED DATA", cwd=self.repo2)
         self.assertEqual((r.returncode, r.stdout), (0, "the answer"), r.stderr)
@@ -169,10 +186,6 @@ class CallTests(IsolatedCase):
             self.assertEqual(list(temp.iterdir()), [])
         self.assertFalse(self.log.exists())                                  # nothing was started
 
-    def edit(self, writes, content="new"):
-        with mock.patch.dict(os.environ, {"AGY_WRITE": ";".join(writes), "AGY_PROJECT": str(self.repo2), "AGY_CONTENT": content}):
-            return tc.agy_run("q", str(self.repo2), edit=True, timeout=60)
-
     def test_files_that_run_later_fail_the_run_at_any_depth_and_in_any_case(self):
         for rel in (".agents/hooks.json", ".AGENTS2/.Agents/hooks.json", "sub/deep/_AGENT/x", "a/.Agent/plugins/p/hooks.json",
                     "x/_agents/hooks.json", ".git/hooks/pre-commit", "vendor/.git/config", ".git/modules/m/hooks/post-checkout",
@@ -250,6 +263,201 @@ class CallTests(IsolatedCase):
                 "os.environ['TRIO_GEMINI_APPROVAL'] = 'yolo'; print(a.agent_cmd('gemini', 0))" % (str(BIN), str(BIN / "agents")))
         r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
         self.assertEqual(r.stdout.split("\n")[:2], ["agy", "agy --mode accept-edits"], r.stderr)
+
+
+@unittest.skipIf(os.name == "nt", "the stub is a POSIX script")
+class AfterCheckTests(CallTestsBase):
+    def fails(self, rel, content="new"):
+        with self.assertRaises(tc.UserError) as got:
+            self.edit([rel], content)
+        self.assertTrue(str(got.exception).startswith(repr(rel)[1:-1]), (rel, str(got.exception)))
+        self.assertTrue((self.repo2 / rel).exists(), rel)
+
+    def test_anything_new_under_a_git_folder_fails_the_run(self):
+        for rel in ("sub/.git/commondir", "a/.git/config", "b/.git/gitdir", "c/.git/HEAD", "d/.git/hooks/post-checkout",
+                    ".git/modules/logs/hooks/post-checkout", ".git/modules/refs/config", ".git/modules/objects/config",
+                    "logs/.git/config", "refs/.git/hooks/x", "objects/.git/commondir", ".git/objects/config",
+                    ".git/refs/x/commondir", ".git/logs/hooks/y", "e/.git/objects/aa/bb"):
+            self.fails(rel)
+
+    def test_a_change_to_git_data_is_seen_without_reading_it(self):
+        self.fails(".git/objects/planted", "one")
+        self.fails(".git/objects/planted", "two")                          # same name, same size
+        marks = tc._snapshot(os.path.realpath(self.repo2))
+        self.assertEqual(marks[".git/objects/planted"][0], "data")
+        self.assertEqual(marks[".git/config"][0], "file")
+        self.assertEqual(self.edit(["ordinary.txt"])[0], "the answer")     # what was there before passes
+
+    def test_names_that_a_file_system_may_read_as_the_same(self):
+        for rel in (".agent\u017f/hooks.json", "x/_agent\u017f/hooks.json", "y/.g\u200cit/config", "z/.GIT/commondir",
+                    "w/\uff0eagents/hooks.json"):
+            self.fails(rel)
+        for name, want in ((".agent\u017f", ".agents"), (".g\u200ci\ufefft", ".git"), ("_AGENT\u017f", "_agents")):
+            self.assertEqual(tc._fold(name), want)
+
+    def test_over_a_limit_before_the_run_nothing_is_started(self):
+        for limit, value in (("AGY_CHECK_MAX_FILES", 1), ("AGY_CHECK_MAX_BYTES", 10), ("AGY_CHECK_MAX_SECONDS", -1)):
+            with mock.patch.object(tc, limit, value), self.assertRaisesRegex(tc.UserError, "not starting.*more than"):
+                self.edit(["ordinary.txt"])
+        self.assertFalse(self.log.exists())
+
+    def test_over_a_limit_after_the_run_it_fails_and_names_the_reason(self):
+        with mock.patch.object(tc, "AGY_CHECK_MAX_BYTES", 100000):
+            with self.assertRaisesRegex(tc.UserError, "reported as failed.*more than 100000 bytes"):
+                self.edit([".agents/big"], "x" * 120000)
+        (self.repo2 / ".agents" / "big").unlink()
+        count = len(tc._snapshot(os.path.realpath(self.repo2)))
+        with mock.patch.object(tc, "AGY_CHECK_MAX_FILES", count):
+            with self.assertRaisesRegex(tc.UserError, "reported as failed.*more than %d files" % count):
+                self.edit([".agents/one-more"])
+
+    def test_the_limits_count_only_what_is_compared(self):
+        for i in range(50):
+            (self.repo2 / ("plain%d" % i)).write_text("y" * 10000)
+        count = len(tc._snapshot(os.path.realpath(self.repo2)))
+        with mock.patch.object(tc, "AGY_CHECK_MAX_FILES", count), mock.patch.object(tc, "AGY_CHECK_MAX_BYTES", 200000):
+            self.assertEqual(self.edit(["ordinary.txt"])[0], "the answer")
+
+    def test_an_incomplete_check_does_not_hide_another_error(self):
+        def fake(*a, **k):
+            (self.repo2 / ".agents").mkdir()
+            (self.repo2 / ".agents" / "big").write_text("x" * 120000)
+            raise KeyboardInterrupt
+        with mock.patch.object(tc, "run_command", fake), mock.patch.object(tc, "AGY_CHECK_MAX_BYTES", 100000), \
+                mock.patch("sys.stderr") as err, self.assertRaises(KeyboardInterrupt):
+            tc.agy_run("q", str(self.repo2), edit=True)
+        self.assertIn("could not all be checked", "".join(str(c.args[0]) for c in err.write.call_args_list))
+
+    @unittest.skipIf(not hasattr(os, "geteuid") or os.geteuid() == 0, "needs a folder that cannot be listed")
+    def test_a_hook_folder_that_cannot_be_listed_fails_closed(self):
+        hooks = self.repo2 / ".agents"
+        hooks.mkdir()
+        hooks.chmod(0o300)
+        try:
+            with self.assertRaisesRegex(tc.UserError, "cannot be listed"):
+                self.edit(["ordinary.txt"])
+        finally:
+            hooks.chmod(0o700)
+        self.assertFalse(self.log.exists())
+
+
+THREADED = """import sys, threading
+sys.path.insert(0, sys.argv[1])
+import trio_common as tc
+def main(argv):
+    t = threading.Thread(target=tc.agy_run, args=("q", argv[0]))
+    t.start()
+    t.join()
+    return 0
+tc.run_main(main, "x", sys.argv[2:])
+"""
+
+DEFERRED = """import os, signal, sys
+sys.path.insert(0, sys.argv[1])
+import trio_common as tc
+tc.stop_agy_on_signals()
+with tc._Starting():
+    os.kill(os.getpid(), signal.SIGTERM)
+    for _ in range(1000):
+        pass
+    print("still here", flush=True)
+print("not reached", flush=True)
+"""
+
+
+@unittest.skipIf(os.name == "nt", "POSIX signals")
+class SignalTests(CallTestsBase):
+    def start(self, command, **kw):
+        temp = self.tmp / "temp"
+        temp.mkdir(exist_ok=True)
+        pidfile = self.tmp / "agy.pid"
+        if pidfile.exists():
+            pidfile.unlink()
+        env = dict(os.environ, TMPDIR=str(temp), AGY_PIDFILE=str(pidfile))
+        p = subprocess.Popen(command, cwd=str(self.repo2), env=env, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, **kw)
+        self.addCleanup(p.stderr.close)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.until(lambda: pidfile.exists() and pidfile.read_text().endswith("\n"))
+        child = int(pidfile.read_text())
+        self.assertEqual(len(list(temp.glob("trio-agy-*"))), 1)
+        return p, child, temp
+
+    def until(self, what):
+        end = time.time() + 30
+        while not what():
+            self.assertLess(time.time(), end, "timed out")
+            time.sleep(0.02)
+
+    def gone(self, pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    def stops(self, command, signum):
+        p, child, temp = self.start(command)
+        p.send_signal(signum)
+        self.assertEqual(p.wait(timeout=30), -signum, p.stderr.read())      # still ends by the signal, as before
+        self.until(lambda: self.gone(child))
+        self.assertEqual(list(temp.glob("trio-agy-*")), [])
+
+    def test_sigterm_and_sighup_stop_agy_and_remove_its_folder(self):
+        gask = [sys.executable, str(BIN / "gask"), "q"]
+        team = [sys.executable, str(BIN / "team"), "-q", "--lead", "gemini", "--reviewer", "none", "what is this?"]
+        for command in (gask, team):
+            for signum in (signal.SIGTERM, signal.SIGHUP):
+                self.stops(command, signum)
+
+    def test_also_for_a_run_on_a_worker_thread(self):
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            self.stops([sys.executable, "-c", THREADED, str(BIN), str(self.repo2)], signum)
+
+    def test_an_ignored_signal_stays_ignored(self):
+        p, child, temp = self.start([sys.executable, str(BIN / "gask"), "q"],
+                                    preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))
+        p.send_signal(signal.SIGHUP)                                        # as under nohup
+        time.sleep(0.5)
+        self.assertIsNone(p.poll())
+        self.assertFalse(self.gone(child))
+        p.send_signal(signal.SIGTERM)
+        self.assertEqual(p.wait(timeout=30), -signal.SIGTERM)
+        self.until(lambda: self.gone(child))
+
+    def test_a_signal_while_a_run_is_being_started_waits_until_it_can_be_stopped(self):
+        r = subprocess.run([sys.executable, "-c", DEFERRED, str(BIN)], capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stdout), (-signal.SIGTERM, "still here\n"), r.stderr)
+
+    def test_nothing_is_left_listed_after_a_run(self):
+        tc.agy_run("q", str(self.repo2))
+        self.assertEqual(tc._AGY_LIVE, {})
+
+
+@unittest.skipIf(os.name == "nt", "the stub is a POSIX script")
+class OutputTests(CallTestsBase):
+    def test_an_answer_that_is_not_valid_utf8_is_not_lost(self):
+        r = self.run_script("gask", "q", cwd=self.repo2, env={"AGY_HEX": b"caf\xe9 \xff done".hex()})
+        self.assertEqual((r.returncode, r.stdout), (0, "caf\ufffd \ufffd done"), r.stderr)
+
+
+@unittest.skipIf(os.name == "nt", "POSIX paths")
+class AliasTests(IsolatedCase):
+    def test_the_data_volume_and_the_folders_above_it_hold_home(self):
+        with mock.patch.object(sys, "platform", "darwin"):
+            for folder in ("/System/Volumes/Data", "/System/Volumes", "/System", "/system/volumes/data"):
+                self.assertTrue(tc._agy_reading_off(folder), folder)
+            self.assertFalse(tc._agy_reading_off(str(self.tmp / "work" / "app")))
+            self.assertFalse(tc._agy_reading_off("/System/Volumes/Data/nowhere/app"))
+
+    def test_another_name_for_a_root_is_seen_by_asking_the_file_system(self):
+        home = str(self.home)
+        alias = os.path.join(os.path.abspath(os.sep) + "alias", home.lstrip(os.sep))
+        real = os.path.samefile
+        with mock.patch.object(os.path, "samefile", lambda a, b: (a, b) == (alias, home) or real(a, b)):
+            self.assertTrue(tc._holds(os.path.abspath(os.sep) + "alias", home))
+        self.assertFalse(tc._holds(os.path.abspath(os.sep) + "alias", home))
 
 
 if __name__ == "__main__":

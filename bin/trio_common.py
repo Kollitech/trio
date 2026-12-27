@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.request
 from pathlib import Path
 
@@ -598,6 +599,7 @@ def run_main(main, prog, argv):
                 stream.reconfigure(encoding="utf-8", errors="replace")
             except (AttributeError, ValueError, OSError):
                 pass
+    stop_agy_on_signals()      # here, on the main thread: runs may later be made on worker threads
     try:
         rc = main(argv)
     except KeyboardInterrupt:
@@ -1348,10 +1350,71 @@ def _kill_group(p):
         pass
 
 
-def run_command(cmd, stdin_text, cwd, timeout, extra_env=None, drop_env=(), stop_on_interrupt=False):
+# ---------- SIGTERM / SIGHUP during an Antigravity run ----------
+# agy runs in its own process group, so a signal to trio (a closed terminal, `kill`) does not reach it. The handler
+# stops the groups trio started and removes their folders, then lets the signal do what it did before. It takes no
+# lock and raises nothing, so it also covers runs on worker threads. Native Windows has no handler.
+_AGY_LIVE = {}            # temporary folder of a run -> (its child or None, the folder it may edit or "")
+_AGY_PREVIOUS = {}
+_agy_starting = []        # one item per run that is being started and is not yet in _AGY_LIVE
+_agy_pending = []         # a signal that arrived meanwhile
+
+
+class _Starting:
+    """Holds back a stop while something is made that the handler could not yet find."""
+
+    def __enter__(self):
+        _agy_starting.append(1)
+
+    def __exit__(self, *exc):
+        _agy_starting.pop()
+        if _agy_pending and not _agy_starting:
+            os.kill(os.getpid(), _agy_pending[0])
+
+
+def _agy_stop(signum, frame):
+    _agy_pending.append(signum)            # first: whoever is starting a run looks here when it is done
+    if _agy_starting:
+        return
+    for base, (child, edited) in list(_AGY_LIVE.items()):
+        if child is not None:
+            _kill_group(child)
+        for _ in range(20):                # the dying child may still be writing there
+            shutil.rmtree(base, ignore_errors=True)
+            if not os.path.lexists(base):
+                break
+            time.sleep(0.05)
+        if edited:
+            try:
+                os.write(2, ("trio: stopped during an editing Antigravity run; the files that run later were not "
+                             "checked in %s\n" % edited).encode("utf-8", "replace"))
+            except OSError:
+                pass
+    signal.signal(signum, _AGY_PREVIOUS.get(signum, signal.SIG_DFL))
+    os.kill(os.getpid(), signum)
+
+
+def stop_agy_on_signals():
+    """Install the handler above (main thread only). A signal that is ignored, as under nohup, stays ignored."""
+    if is_windows() or threading.current_thread() is not threading.main_thread():
+        return
+    for name in ("SIGTERM", "SIGHUP"):
+        signum = getattr(signal, name, None)
+        if signum is None:
+            continue
+        previous = signal.getsignal(signum)
+        if previous in (signal.SIG_IGN, None, _agy_stop):
+            continue
+        _AGY_PREVIOUS[signum] = previous
+        signal.signal(signum, _agy_stop)
+
+
+def run_command(cmd, stdin_text, cwd, timeout, extra_env=None, drop_env=(), stop_on_interrupt=False,
+                watch=None):
     """Run cmd in its own process group; kill that group on timeout. Returns (stdout, stderr, rc|None).
     On Windows: its own console process group, the whole tree is stopped with taskkill on timeout, text is
-    UTF-8 and travels as bytes (no newline translation). stop_on_interrupt: Ctrl-C ends the child on POSIX too."""
+    UTF-8 and travels as bytes (no newline translation). stop_on_interrupt: Ctrl-C ends the child on POSIX too.
+    watch: the key in _AGY_LIVE under which the child is listed for the signal handler while it runs."""
     e = dict(os.environ)
     e.update(extra_env or {})
     for k in drop_env:
@@ -1363,23 +1426,26 @@ def run_command(cmd, stdin_text, cwd, timeout, extra_env=None, drop_env=(), stop
     suspended = bool(win and job is not None and job.h is not None and os.name == "nt")
     if suspended:                        # start frozen, join the job, then let it run: it cannot start a grandchild first
         group = {"creationflags": group["creationflags"] | 0x00000004}       # CREATE_SUSPENDED
-    try:
-        kw = {} if win else {"text": True}
-        p = subprocess.Popen(cmd, stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd, env=e,
-                             **group, **kw)
-    except OSError as ex:
+    with _Starting():
+        try:
+            kw = {} if win else {"encoding": "utf-8", "errors": "replace"}
+            p = subprocess.Popen(cmd, stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd, env=e,
+                                 **group, **kw)
+            if watch is not None:
+                _AGY_LIVE[watch] = (p, _AGY_LIVE[watch][1])
+        except OSError as ex:
+            if job is not None:
+                job.close()
+            return "", f"could not start {cmd[0]}: {ex}", 127
+        data = stdin_text.encode("utf-8", "replace") if (win and stdin_text is not None) else stdin_text
         if job is not None:
-            job.close()
-        return "", f"could not start {cmd[0]}: {ex}", 127
-    data = stdin_text.encode("utf-8", "replace") if (win and stdin_text is not None) else stdin_text
-    if job is not None:
-        job.assign(p)
-    if suspended:
-        if not _resume(p):
-            kill_tree(p)
-            job.close()
-            return "", f"could not start {cmd[0]}: the new process could not be resumed", 127
+            job.assign(p)
+        if suspended:
+            if not _resume(p):
+                kill_tree(p)
+                job.close()
+                return "", f"could not start {cmd[0]}: the new process could not be resumed", 127
 
     def stop_all():
         """Timeout or Ctrl-C: end the child and everything it started."""
@@ -1393,30 +1459,34 @@ def run_command(cmd, stdin_text, cwd, timeout, extra_env=None, drop_env=(), stop
             err = err.decode("utf-8", "replace").replace("\r\n", "\n") if isinstance(err, bytes) else err
         return out or "", err or ""
     try:
-        out, err = p.communicate(data, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        stop_all()
         try:
-            p.communicate(timeout=5)
-        except Exception:
-            pass
-        if job is not None:
-            job.close()
-        return "", f"timed out after {timeout:g}s", None
-    except BrokenPipeError:
-        out, err = "", "child closed its input early"
-    except KeyboardInterrupt:
-        if win or stop_on_interrupt:
+            out, err = p.communicate(data, timeout=timeout)
+        except subprocess.TimeoutExpired:
             stop_all()
-        if job is not None:
-            job.close()
-        raise
-    if not win:
-        _kill_group(p)   # sweep any stragglers that outlived the CLI
-    else:
-        job.close()      # Windows: closing the job ends stragglers (no PID is ever signalled after exit)
-    out, err = done(out, err)
-    return out, err, p.returncode
+            try:
+                p.communicate(timeout=5)
+            except Exception:
+                pass
+            if job is not None:
+                job.close()
+            return "", f"timed out after {timeout:g}s", None
+        except BrokenPipeError:
+            out, err = "", "child closed its input early"
+        except KeyboardInterrupt:
+            if win or stop_on_interrupt:
+                stop_all()
+            if job is not None:
+                job.close()
+            raise
+        if not win:
+            _kill_group(p)   # sweep any stragglers that outlived the CLI
+        else:
+            job.close()      # Windows: closing the job ends stragglers (no PID is ever signalled after exit)
+        out, err = done(out, err)
+        return out, err, p.returncode
+    finally:
+        if watch is not None:            # reaped or stopped: its group must not be signalled again
+            _AGY_LIVE[watch] = (None, _AGY_LIVE[watch][1])
 
 
 def oneshot(agent, prompt, cwd=None, timeout=600, live_title=None):
@@ -1593,7 +1663,15 @@ def _holds(folder, target):
     """Is `target` the folder itself or somewhere below it? Deliberately generous: letter case is ignored, links are
     looked at both as written and resolved, and the file system is asked whether two names are the same folder."""
     want = os.path.normpath(folder).casefold()
-    for t in {os.path.abspath(target), os.path.realpath(target)}:
+    targets = {os.path.abspath(target), os.path.realpath(target)}
+    if sys.platform == "darwin":       # firmlinks: the same files are also found below the data volume
+        targets |= {"/System/Volumes/Data" + t for t in targets if t.startswith("/")}
+    for t in targets:
+        try:                           # another name for a root: the target's whole path is found below the folder
+            if os.path.samefile(os.path.join(folder, os.path.splitdrive(t)[1].lstrip("/\\")), t):
+                return True
+        except OSError:
+            pass
         for p in _parents(t):
             if p.casefold() == want:
                 return True
@@ -1661,49 +1739,109 @@ def _agy_command(prompt, folder, edit=False, model=None):
     return argv, note + prompt
 
 
+# Characters that HFS+ leaves out when it compares names, so that ".g\u200cit" is ".git" there
+_IGNORED_IN_NAMES = dict.fromkeys(i for a, b in ((0x200C, 0x200F), (0x202A, 0x202E), (0x206A, 0x206F), (0xFEFF, 0xFEFF))
+                                  for i in range(a, b + 1))
+
+
+def _fold(name):
+    """A file name as a file system that ignores letter case or character form may see it (macOS takes the long s,
+    U+017F, for s). Generous on purpose: a name that only might be the same is treated as the same."""
+    name = unicodedata.normalize("NFKC", name.translate(_IGNORED_IN_NAMES))
+    return unicodedata.normalize("NFKC", name.casefold())
+
+
 def _runs_later(parts):
-    """Is this path (its components below the folder) one that a later agy or git run would execute: anything in a
-    hook folder, or git's hooks and config (also a submodule's or worktree's, and a .git that is a file or link)."""
-    low = [p.casefold() for p in parts]
-    if any(p in AGY_HOOK_DIRS for p in low):
-        return True
-    if ".git" not in low:
-        return False
-    rest = low[low.index(".git") + 1:]
-    return not rest or "hooks" in rest or rest[-1].startswith("config")
+    """Is this path (its components below the folder) one that a later agy or git run would execute or follow:
+    anything in a hook folder, and anything at all named .git or below it."""
+    return any(p == ".git" or p in AGY_HOOK_DIRS for p in map(_fold, parts))
 
 
-def _content_mark(path):
+def _git_bulk(parts):
+    """Is this in the objects, logs or refs folder that sits directly in a .git folder? Those hold git's data and can
+    be large, so their files are compared by size and dates and are not read."""
+    low = [_fold(p) for p in parts]
+    return any(a == ".git" and b in ("objects", "logs", "refs") for a, b in zip(low, parts[1:]))
+
+
+# How much one look at the files that run later may cost. Past any of these the check is incomplete, so the run fails.
+AGY_CHECK_MAX_FILES = 200000            # files, folders and links that are compared
+AGY_CHECK_MAX_BYTES = 1 << 30           # bytes read
+AGY_CHECK_MAX_SECONDS = 60              # the whole walk
+
+
+class _CheckIncomplete(UserError):
+    pass
+
+
+class _Budget:
+    def __init__(self):
+        self.files = self.bytes = 0
+        self.end = time.monotonic() + AGY_CHECK_MAX_SECONDS
+
+    def clock(self, name):
+        if time.monotonic() > self.end:
+            raise _CheckIncomplete("more than %g seconds were needed (at %r)" % (AGY_CHECK_MAX_SECONDS, name))
+
+    def file(self, name):
+        self.files += 1
+        if self.files > AGY_CHECK_MAX_FILES:
+            raise _CheckIncomplete("more than %d files to compare (at %r)" % (AGY_CHECK_MAX_FILES, name))
+
+    def read(self, count, name):
+        self.bytes += count
+        if self.bytes > AGY_CHECK_MAX_BYTES:
+            raise _CheckIncomplete("more than %d bytes to read (at %r)" % (AGY_CHECK_MAX_BYTES, name))
+        self.clock(name)
+
+
+def _content_mark(path, name, budget, bulk=False):
     """What a file holds, so that a change shows whatever its dates say. Only ordinary files are opened."""
     try:
         st = os.stat(path)
-        if not stat.S_ISREG(st.st_mode):
-            return ("other", stat.S_IFMT(st.st_mode))
+    except OSError:
+        return ("missing",)
+    if not stat.S_ISREG(st.st_mode):
+        return ("other", stat.S_IFMT(st.st_mode))
+    dates = (stat.S_IMODE(st.st_mode), st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    if bulk:
+        return ("data",) + dates
+    try:
         digest = hashlib.sha256()
         with open(path, "rb") as fh:
             for chunk in iter(lambda: fh.read(1 << 20), b""):
+                budget.read(len(chunk), name)
                 digest.update(chunk)
         return ("file", stat.S_IMODE(st.st_mode), digest.hexdigest())
     except OSError:
-        return ("unreadable",)
+        return ("unreadable",) + dates
 
 
 def _snapshot(folder):
     """{path below folder: mark} for everything _runs_later, at any depth. A link with such a name is followed, since
-    writing to what it points at changes what would run."""
+    writing to what it points at changes what would run. Raises _CheckIncomplete rather than leave any of it out."""
     found, followed = {}, set()
+    budget = _Budget()
     todo = [(folder, ())]
     while todo:
         where, above = todo.pop()
+        budget.clock("/".join(above))
         try:
             entries = sorted(os.scandir(where), key=lambda e: e.name)        # the same order before and after
+        except (FileNotFoundError, NotADirectoryError):
+            continue
         except OSError:
+            if _runs_later(above):          # a folder that cannot be listed may still be written to
+                raise _CheckIncomplete("the folder %r cannot be listed" % "/".join(above))
             continue
         for entry in entries:
             parts = above + (entry.name,)
             flagged = _runs_later(parts)
-            in_git = ".git" in [p.casefold() for p in above]
             name = "/".join(parts)
+            budget.clock(name)
+            if flagged:
+                budget.file(name)
+            bulk = flagged and _git_bulk(parts)
             if entry.is_symlink():
                 if not flagged:
                     continue
@@ -1713,26 +1851,30 @@ def _snapshot(folder):
                 except OSError:
                     link = ""
                 if not os.path.isdir(target):
-                    found[name] = ("link", link, _content_mark(target))
+                    found[name] = ("link", link, _content_mark(target, name, budget, bulk))
                     continue
                 found[name] = ("link", link)
-                if target not in followed:                           # a link loop ends here
-                    followed.add(target)
+                # a link loop ends here; a folder seen as bulk data is looked at again when reached as anything else
+                if (target, bulk) not in followed:
+                    followed.add((target, bulk))
                     todo.append((target, parts))
             elif entry.is_dir(follow_symlinks=False):
-                if flagged and parts[-1].casefold() != ".git":
+                if flagged:
                     found[name] = ("dir",)
-                if not (in_git and entry.name.casefold() in ("objects", "logs", "refs")):
-                    todo.append((entry.path, parts))
+                todo.append((entry.path, parts))
             elif flagged:
-                found[name] = _content_mark(entry.path)
+                found[name] = _content_mark(entry.path, name, budget, bulk)
     return found
 
 
 def _planted(before, folder):
     after = _snapshot(folder)
     new = sorted(n for n, mark in after.items() if before.get(n) != mark)
-    return [n for n in new if not any(x.startswith(n + "/") for x in new)]      # name the file, not its new folders too
+    holders = set()                                    # name the file, not its new folders too
+    for n in new:
+        parts = n.split("/")
+        holders.update("/".join(parts[:i]) for i in range(1, len(parts)))
+    return [n for n in new if n not in holders]
 
 
 def _planted_message(names, folder):
@@ -1758,7 +1900,10 @@ def agy_run(prompt, cwd=None, edit=False, model=None, timeout=None):
     it starts in a new empty folder and is given the project by path. The prompt goes on stdin: with -p it would
     ignore piped data. Raises UserError when the run is refused."""
     folder = os.path.realpath(str(cwd) if cwd else getcwd())
-    base = os.path.realpath(tempfile.mkdtemp(prefix="trio-agy-"))
+    stop_agy_on_signals()
+    with _Starting():
+        base = os.path.realpath(tempfile.mkdtemp(prefix="trio-agy-"))
+        _AGY_LIVE[base] = (None, folder if edit else "")
     try:
         _check_scratch(base, folder)
         argv, text = _agy_command(prompt, folder, edit, model)
@@ -1766,23 +1911,33 @@ def agy_run(prompt, cwd=None, edit=False, model=None, timeout=None):
             raise UserError("not starting Antigravity: the folder's path is too long for its permission rules to fit "
                             "on a Windows command line")
         text = text.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
-        before = _snapshot(folder) if edit and not _agy_reading_off(folder) else None
+        try:
+            before = _snapshot(folder) if edit and not _agy_reading_off(folder) else None
+        except _CheckIncomplete as e:
+            raise UserError("not starting Antigravity: the files in %s that run later cannot all be checked, because "
+                            "%s" % (folder, e))
         done = False
         try:
             # git variables could point it at a work tree (and its hooks) from anywhere
             out, err, rc = run_command(argv, text, base, timeout, extra_env={"PWD": base},
                                        drop_env=("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "OLDPWD"),
-                                       stop_on_interrupt=True)
+                                       stop_on_interrupt=True, watch=base)
             done = True
         finally:                 # also after a timeout, a failure or Ctrl-C
             if before is not None:
-                names = _planted(before, folder)
-                if names and done:
-                    raise UserError(_planted_message(names, folder))
-                if names:        # already on the way out with another error: still say it
-                    sys.stderr.write("trio: %s\n" % _planted_message(names, folder))
+                try:
+                    names = _planted(before, folder)
+                    problem = _planted_message(names, folder) if names else ""
+                except _CheckIncomplete as e:
+                    problem = ("the run is reported as failed: the files in %s that run later could not all be checked "
+                               "afterwards, because %s. Check them before using agy or git there" % (folder, e))
+                if problem and done:
+                    raise UserError(problem)
+                if problem:      # already on the way out with another error: still say it
+                    sys.stderr.write("trio: %s\n" % problem)
     finally:
         shutil.rmtree(base, ignore_errors=True)
+        _AGY_LIVE.pop(base, None)
     if rc == 0 and not out.strip():
         return "", AGY_NO_ANSWER, 1
     return out, err, rc
